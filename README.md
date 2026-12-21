@@ -75,18 +75,18 @@ If you only need one image once, native `codex exec` is enough. If you need repe
 
 #### Option 1: Download a release archive
 
-Download the archive for your OS/arch from [GitHub Releases](https://github.com/walker1211/codex-imgen/releases), then unpack it:
+Download the archive for your OS/arch from [GitHub Releases](https://github.com/walker1211/codex-imgen/releases), then open a Bash shell in the download directory. This example uses an Apple silicon Mac. For other platforms, replace `darwin-arm64` in both commands with the suffix from the archive (for example, `linux-amd64` or `windows-arm64`).
 
 ```bash
-tar -xzf codex-imgen_<tag>_<os>_<arch>.tar.gz
-cd codex-imgen_<tag>_<os>_<arch>
-cp configs/config.example.yaml configs/config.yaml
+tar -xzf codex-imgen-darwin-arm64.tar.gz
+cd codex-imgen-darwin-arm64
+[ -e configs/config.yaml ] || cp configs/config.example.yaml configs/config.yaml
 # Optional for API credentials or email settings, skip if .env already exists
-cp .example.env .env
+[ -e .env ] || cp .example.env .env
 ./imgen --help
 ```
 
-On Windows, run `imgen.exe --help`.
+In Windows PowerShell, run `.\imgen.exe --help` from the extracted directory.
 
 Release archives include the `imgen` and `skill-sync` binaries, `.agents/skills/imgen`, `.openclaw/skills/imgen`, `configs/config.example.yaml`, `.example.env`, README files, and `LICENSE`.
 
