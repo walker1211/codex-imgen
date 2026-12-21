@@ -75,18 +75,18 @@ Codex CLI 本身已经有图像生成能力。`codex-imgen` 关注的是它外�
 
 #### 方式一：下载 Release 归档
 
-从 [GitHub Releases](https://github.com/walker1211/codex-imgen/releases) 下载对应 OS/arch 的归档，然后解压：
+从 [GitHub Releases](https://github.com/walker1211/codex-imgen/releases) 下载对应系统和架构的归档，在下载目录打开 Bash。以下以 Apple 芯片的 Mac 为例。其他平台请把前两条命令中的 `darwin-arm64` 都换成下载文件名里的平台后缀，例如 `linux-amd64` 或 `windows-arm64`。
 
 ```bash
-tar -xzf codex-imgen_<tag>_<os>_<arch>.tar.gz
-cd codex-imgen_<tag>_<os>_<arch>
-cp configs/config.example.yaml configs/config.yaml
+tar -xzf codex-imgen-darwin-arm64.tar.gz
+cd codex-imgen-darwin-arm64
+[ -e configs/config.yaml ] || cp configs/config.example.yaml configs/config.yaml
 # 可选，用于 API 凭据或邮件配置，已有 .env 请跳过
-cp .example.env .env
+[ -e .env ] || cp .example.env .env
 ./imgen --help
 ```
 
-Windows 下运行 `imgen.exe --help`。
+在 Windows PowerShell 中，进入解压后的目录运行 `.\imgen.exe --help`。
 
 Release 归档包含 `imgen`、`skill-sync` 二进制、`.agents/skills/imgen`、`.openclaw/skills/imgen`、`configs/config.example.yaml`、`.example.env`、README 文件和 `LICENSE`。
 
