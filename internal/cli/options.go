@@ -26,6 +26,7 @@ type Command struct {
 	Name         string
 	Prompt       string
 	Images       []string
+	Mask         string
 	Count        int
 	Concurrency  int
 	JobID        string
@@ -95,6 +96,13 @@ func parseRun(args []string) (Command, error) {
 	fs.SetOutput(io.Discard)
 	cmd := Command{Name: "run", Count: 1, Concurrency: 2}
 	generationFlags(fs, &cmd)
+	fs.Func("mask", "", func(value string) error {
+		if strings.TrimSpace(value) == "" || cmd.Mask != "" {
+			return errors.New("expected one non-empty mask path")
+		}
+		cmd.Mask = value
+		return nil
+	})
 	fs.IntVar(&cmd.Count, "count", 1, "")
 	fs.IntVar(&cmd.Concurrency, "concurrency", 2, "")
 	fs.BoolVar(&cmd.JSON, "json", false, "")
@@ -104,6 +112,9 @@ func parseRun(args []string) (Command, error) {
 	}
 	if fs.NArg() != 1 {
 		return Command{}, errors.New("expected exactly one prompt argument")
+	}
+	if cmd.Mask != "" && (len(cmd.Images) != 1 || cmd.Count != 1) {
+		return Command{}, errors.New("--mask requires exactly one --image and one output")
 	}
 	cmd.Prompt = fs.Arg(0)
 	return cmd, nil
@@ -161,6 +172,7 @@ Flags:
   --count int          target image count
   --concurrency int    per-job max concurrency
   --image path         local reference image path, repeatable
+  --mask path          transparent PNG matching one PNG input (sync openai/relay, one output)
   --json               output JSON instead of plain text
   --help               show this help text
 `) + "\n"

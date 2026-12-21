@@ -14,6 +14,7 @@ import (
 type SyncRequest struct {
 	Prompt      string
 	Images      []string
+	Mask        string
 	Count       int
 	Concurrency int
 }
@@ -176,6 +177,7 @@ func (a App) Run(ctx context.Context, args []string) int {
 		res, err := a.Engine.RunSync(ctx, SyncRequest{
 			Prompt:      cmd.Prompt,
 			Images:      cmd.Images,
+			Mask:        cmd.Mask,
 			Count:       cmd.Count,
 			Concurrency: cmd.Concurrency,
 		})

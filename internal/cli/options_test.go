@@ -78,3 +78,19 @@ func TestParseOptionsDoctorRejectsUnknownTarget(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestMaskOnlyForOneSynchronousEdit(t *testing.T) {
+	for _, args := range [][]string{
+		{"--mask", "m.png", "draw"},
+		{"--image", "a.png", "--mask=", "draw"},
+		{"--image", "a.png", "--mask", "m.png", "--mask", "m.png", "draw"},
+		{"--image", "a.png", "--image", "b.png", "--mask", "m.png", "draw"},
+		{"--image", "a.png", "--mask", "m.png", "--count", "2", "draw"},
+		{"submit", "--image", "a.png", "--mask", "m.png", "draw"},
+		{"serve", "--mask", "m.png"},
+	} {
+		if _, err := ParseCommand(args); err == nil {
+			t.Errorf("accepted invalid masked edit %q", args)
+		}
+	}
+}

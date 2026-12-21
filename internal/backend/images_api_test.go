@@ -60,7 +60,7 @@ func TestImagesAPIRequestAndPrivateDelivery(t *testing.T) {
 						key = "image[]"
 						expected = "/prefix" + expected
 					}
-					if r.URL.Path != expected || r.ParseMultipartForm(1<<20) != nil || r.FormValue("prompt") != "paper boat" || r.FormValue("model") != "image-test" || r.FormValue("quality") != "high" || len(r.MultipartForm.File[key]) != len(tc.images) {
+					if r.URL.Path != expected || r.ParseMultipartForm(1<<20) != nil || r.FormValue("prompt") != "paper boat" || r.FormValue("model") != "image-test" || r.FormValue("quality") != "high" || len(r.MultipartForm.File[key]) != len(tc.images) || len(r.MultipartForm.File["mask"]) != 0 {
 						t.Error("incorrect edit request")
 						return
 					}
@@ -201,5 +201,53 @@ func TestCodexPruningPreservesPaidOutputsAndWrites(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 3 {
 		t.Fatal("ordinary retention changed")
+	}
+}
+
+func TestInvalidMaskNeverSent(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	encode := func(name string, img image.Image) string {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return write(name, buf.Bytes())
+	}
+	raw := samplePNG(t)
+	ref := write("private-ref.png", raw)
+	broken := write("private-broken.png", raw[:len(raw)-8])
+	opaque := encode("opaque.png", image.NewGray(image.Rect(0, 0, 2, 1)))
+	other := encode("different.png", image.NewNRGBA(image.Rect(0, 0, 1, 1)))
+	invalid := write("invalid.png", []byte("not png"))
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(400) }))
+	defer server.Close()
+	g, err := NewImagesAPI(server.URL, "test-only", config.ImageOptions{Model: "test"}, dir, "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		images []string
+		mask   string
+	}{
+		{nil, ref}, {[]string{ref, ref}, ref}, {[]string{ref}, broken}, {[]string{broken}, ref},
+		{[]string{ref}, opaque}, {[]string{ref}, other}, {[]string{ref}, invalid}, {[]string{ref}, filepath.Join(dir, "missing.png")},
+	} {
+		_, err := g.Generate(context.Background(), GenerateRequest{Prompt: "edit", Images: tc.images, Mask: tc.mask})
+		if !errors.Is(err, ErrImagesAPI) || Retryable(err) || strings.Contains(err.Error(), dir) {
+			t.Fatalf("unsafe mask failure: %v", err)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("sent invalid edit")
 	}
 }

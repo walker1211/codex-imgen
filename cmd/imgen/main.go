@@ -136,7 +136,7 @@ func makeGenerator(home string, cfg *config.Config, cmd cli.Command) (backend.Ge
 	var base, key string
 	switch b.Type {
 	case "built_in_codex":
-		if cmd.ImageModel != "" || cmd.Quality != "" || cmd.Size != "" {
+		if cmd.ImageModel != "" || cmd.Quality != "" || cmd.Size != "" || cmd.Mask != "" {
 			return nil, fmt.Errorf("image flags require --backend openai or relay")
 		}
 		return backend.BuiltinCodex{

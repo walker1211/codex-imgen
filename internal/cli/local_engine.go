@@ -30,7 +30,7 @@ func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Resul
 		req.Concurrency = req.Count
 	}
 
-	prompt := codex.BuildPrompt(e.Prelude, e.Prefix, req.Prompt)
+	input := backend.GenerateRequest{Prompt: codex.BuildPrompt(e.Prelude, e.Prefix, req.Prompt), Images: req.Images, Mask: req.Mask}
 
 	images := make([]result.ImageResult, req.Count)
 	sem := make(chan struct{}, req.Concurrency)
@@ -55,7 +55,7 @@ func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Resul
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			generated, err := e.generateWithRetry(requestCtx, prompt, req.Images)
+			generated, err := e.generateWithRetry(requestCtx, input)
 			if err != nil {
 				images[i] = result.ImageResult{Index: i + 1, Status: "failed", Error: err.Error()}
 				select {
@@ -97,11 +97,12 @@ func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Resul
 	return result.Result{OK: true, Prompt: req.Prompt, Status: "completed", Count: req.Count, Completed: len(images), Images: images}, nil
 }
 
-func (e LocalEngine) generateWithRetry(ctx context.Context, prompt string, images []string) (backend.GenerateResult, error) {
+func (e LocalEngine) generateWithRetry(ctx context.Context, input backend.GenerateRequest) (backend.GenerateResult, error) {
 	attempts := e.maxAttempts()
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		generated, err := e.Generator.Generate(ctx, backend.GenerateRequest{Prompt: prompt, Images: images, Attempt: attempt})
+		input.Attempt = attempt
+		generated, err := e.Generator.Generate(ctx, input)
 		if err == nil {
 			return generated, nil
 		}
