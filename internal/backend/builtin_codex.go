@@ -63,13 +63,13 @@ func (b BuiltinCodex) Generate(ctx context.Context, req GenerateRequest) (Genera
 	if runner == nil {
 		runner = codex.Runner{}
 	}
-	started := time.Now()
+	window := beginRecovery(b.codexHome())
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	result, err := runner.Run(runCtx, codex.Request{
 		CheckImage: func(threadID string) bool {
 			// Give Codex time to finish its normal response and usage reporting.
-			if _, ok := completedPNG(b.codexHome(), threadID, started, 3*time.Second); !ok {
+			if _, ok := window.completedPNG(threadID, 3*time.Second); !ok {
 				return false
 			}
 			stop()
@@ -90,7 +90,7 @@ func (b BuiltinCodex) Generate(ctx context.Context, req GenerateRequest) (Genera
 	if runCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		// Recheck after the process has stopped, including files completed just before timeout.
 		var ok bool
-		recovered, ok = completedPNG(b.codexHome(), parser.ThreadID(result.Stdout), started, 0)
+		recovered, ok = window.completedPNG(parser.ThreadID(result.Stdout), 0)
 		if !ok {
 			if errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
 				return GenerateResult{}, fmt.Errorf("codex exec: %w; check generated images before retrying", context.DeadlineExceeded)
@@ -105,7 +105,7 @@ func (b BuiltinCodex) Generate(ctx context.Context, req GenerateRequest) (Genera
 			return GenerateResult{}, fmt.Errorf("%w: source image changed", ErrNoRetry)
 		}
 	} else if err != nil {
-		if _, ok := completedPNG(b.codexHome(), parser.ThreadID(result.Stdout), started, 0); ok {
+		if _, ok := window.completedPNG(parser.ThreadID(result.Stdout), 0); ok {
 			return GenerateResult{}, fmt.Errorf("%w: codex failed after saving an image", ErrNoRetry)
 		}
 		return GenerateResult{}, fmt.Errorf("codex exec failed: %s", formatCommandError(err, result))

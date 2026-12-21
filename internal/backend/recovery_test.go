@@ -56,13 +56,10 @@ exec sleep 15
 
 func TestCodexDeadlineRecoveryOnlyUsesCurrentCompletePNG(t *testing.T) {
 	raw := samplePNG(t)
-	for _, kind := range []string{"valid", "empty", "truncated", "stale", "symlink", "other thread", "multiple", "cancel", "command failure", "delivery failure"} {
+	for _, kind := range []string{"valid", "coarse timestamp", "preexisting", "empty", "truncated", "stale", "symlink", "other thread", "multiple", "cancel", "command failure", "delivery failure"} {
 		t.Run(kind, func(t *testing.T) {
 			home := t.TempDir()
 			dir := filepath.Join(home, "generated_images", "current")
-			if err := os.MkdirAll(dir, 0700); err != nil {
-				t.Fatal(err)
-			}
 			file := filepath.Join(dir, "ig.png")
 			write := func(path string, data []byte) {
 				t.Helper()
@@ -70,21 +67,35 @@ func TestCodexDeadlineRecoveryOnlyUsesCurrentCompletePNG(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if kind == "stale" {
-				write(file, raw)
-				if err := os.Chtimes(file, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+			makeDir := func() {
+				t.Helper()
+				if err := os.MkdirAll(dir, 0700); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if kind == "preexisting" {
+				makeDir()
+				write(file, raw)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			b := BuiltinCodex{CodexHome: home}
 			b.Runner = runFunc(func(c context.Context, r codex.Request) (codex.RunResult, error) {
+				makeDir()
 				switch kind {
+				case "coarse timestamp", "stale":
+					write(file, raw)
+					mtime := time.Now().Add(-500 * time.Millisecond)
+					if kind == "stale" {
+						mtime = time.Unix(1, 0)
+					}
+					if err := os.Chtimes(file, mtime, mtime); err != nil {
+						t.Fatal(err)
+					}
 				case "command failure":
 					write(file, raw)
 					return codex.RunResult{Stdout: `{"type":"thread.started","thread_id":"current"}`}, errors.New("exit status 1")
-				case "empty", "stale":
+				case "empty", "preexisting":
 				case "truncated":
 					write(file, raw[:len(raw)-8])
 				case "symlink":
@@ -111,7 +122,7 @@ func TestCodexDeadlineRecoveryOnlyUsesCurrentCompletePNG(t *testing.T) {
 				write(b.DeliveryDir, raw)
 			}
 			got, err := b.Generate(ctx, GenerateRequest{})
-			if kind == "valid" {
+			if kind == "valid" || kind == "coarse timestamp" {
 				if err != nil || got.Path != file {
 					t.Fatalf("did not recover valid file: %v", err)
 				}
@@ -134,13 +145,13 @@ func (f runFunc) Run(ctx context.Context, r codex.Request) (codex.RunResult, err
 func TestRecoverPNGAtItemDeadlineUsesValidatedBytes(t *testing.T) {
 	home := t.TempDir()
 	dir := filepath.Join(home, "generated_images", "current")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
 	raw := samplePNG(t)
 	path := filepath.Join(dir, "ig.png")
 	b := BuiltinCodex{CodexHome: home, DeliveryDir: t.TempDir(), CleanupSourceThreadDir: true}
 	b.Runner = runFunc(func(ctx context.Context, _ codex.Request) (codex.RunResult, error) {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(path, raw, 0600); err != nil {
 			t.Fatal(err)
 		}

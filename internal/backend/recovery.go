@@ -38,16 +38,36 @@ func (r recoveredPNG) cleanup() error {
 	return nil
 }
 
+// A new codex exec gets its own thread. Snapshot names only, without
+// inspecting any files belonging to other sessions.
+type recoveryWindow struct {
+	root     string
+	existing map[string]bool
+	started  time.Time
+}
+
+func beginRecovery(home string) recoveryWindow {
+	root := filepath.Join(home, "generated_images")
+	entries, err := os.ReadDir(root)
+	if err != nil && !os.IsNotExist(err) {
+		return recoveryWindow{}
+	}
+	existing := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		existing[entry.Name()] = true
+	}
+	return recoveryWindow{root: root, existing: existing, started: time.Now()}
+}
+
 // Only recover a single, complete image written by this invocation. Never
 // follow a Saved-to URI or search other sessions when the command timed out.
-func completedPNG(home, thread string, started time.Time, quiet time.Duration) (recoveredPNG, bool) {
+func (w recoveryWindow) completedPNG(thread string, quiet time.Duration) (recoveredPNG, bool) {
 	var none recoveredPNG
-	if !filepath.IsLocal(thread) || filepath.Base(thread) != thread || thread == "." {
+	if w.existing == nil || w.existing[thread] || !filepath.IsLocal(thread) || filepath.Base(thread) != thread || thread == "." {
 		return none, false
 	}
-	root := filepath.Join(home, "generated_images")
-	dir := filepath.Join(root, thread)
-	for _, d := range []string{root, dir} {
+	dir := filepath.Join(w.root, thread)
+	for _, d := range []string{w.root, dir} {
 		if info, err := os.Lstat(d); err != nil || !info.IsDir() {
 			return none, false
 		}
@@ -56,8 +76,10 @@ func completedPNG(home, thread string, started time.Time, quiet time.Duration) (
 	if err != nil || len(files) != 1 || !strings.EqualFold(filepath.Ext(files[0].Name()), ".png") {
 		return none, false
 	}
+	// Filesystem timestamps can lag the process clock. Allow one second
+	// for timestamp granularity only after ruling out pre-existing sessions.
 	info, err := files[0].Info()
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxImageBytes || info.ModTime().Before(started) || time.Since(info.ModTime()) < quiet {
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxImageBytes || info.ModTime().Before(w.started.Add(-time.Second)) || time.Since(info.ModTime()) < quiet {
 		return none, false
 	}
 	path := filepath.Join(dir, info.Name())
