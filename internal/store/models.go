@@ -14,7 +14,10 @@ type Job struct {
 	NotificationStatus   string
 }
 
+const UsagePhase = "images_api.usage"
+
 type JobImage struct {
+	UsageJSON  string
 	JobID      string
 	ImageIndex int
 	Status     string

@@ -32,7 +32,11 @@ func (s *Store) GetJob(ctx context.Context, jobID string) (Job, []JobImage, erro
 		}
 		return Job{}, nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT job_id, image_index, status, path, uri, last_error, started_at FROM job_images WHERE job_id = ? ORDER BY image_index`, jobID)
+	rows, err := s.db.QueryContext(ctx, `SELECT job_id, image_index, status, path, uri, last_error, started_at,
+	    COALESCE((SELECT detail FROM job_image_attempt_phases p
+	              WHERE p.job_id=i.job_id AND p.image_index=i.image_index AND p.phase=?
+	              ORDER BY p.attempt DESC LIMIT 1), '')
+	    FROM job_images i WHERE job_id = ? ORDER BY image_index`, UsagePhase, jobID)
 	if err != nil {
 		return Job{}, nil, err
 	}
@@ -41,7 +45,7 @@ func (s *Store) GetJob(ctx context.Context, jobID string) (Job, []JobImage, erro
 	for rows.Next() {
 		var image JobImage
 		var startedAt int64
-		if err := rows.Scan(&image.JobID, &image.ImageIndex, &image.Status, &image.Path, &image.URI, &image.LastError, &startedAt); err != nil {
+		if err := rows.Scan(&image.JobID, &image.ImageIndex, &image.Status, &image.Path, &image.URI, &image.LastError, &startedAt, &image.UsageJSON); err != nil {
 			return Job{}, nil, err
 		}
 		if startedAt > 0 {

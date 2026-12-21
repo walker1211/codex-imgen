@@ -6,6 +6,10 @@ This reference is platform-neutral. OpenClaw or another local agent can use it t
 
 `imgen` is a Go CLI for Codex CLI's built-in `$imagegen` workflow. It supports synchronous image generation, local asynchronous service jobs, and realtime WebSocket generation when `imgen serve` is running.
 
+## Optional Images API
+
+Only use a paid route selected by the user or already configured. Run `./imgen --json --backend openai --quality low --size 1024x1024 "prompt"` or `./imgen --json --backend relay --image ./ref.png "prompt"`. Both support `--image-model`. The service selects its backend at startup with `serve --backend`. Paid service modes and clients require a separate local `IMGEN_SERVICE_TOKEN`. On partial failure retain completed paths and never retry the batch automatically. Never direct an official key to a relay. Use the local environment variables in `.example.env` without displaying their values. Relay routing may substitute a model according to server policy. Report actual returned usage when available. Do not resend an uncertain request. Prompts and reference images go to the selected provider.
+
 ## Required local setup
 
 `imgen` has two local requirements:
@@ -22,7 +26,7 @@ bash ./build.sh
 ./imgen --help
 ```
 
-The `.env` file is only needed when email secrets are enabled. The CLI reads `configs/config.yaml` from the current working directory, so a globally installed `imgen` binary is not enough by itself; the caller still needs a config cwd.
+Use a private `.env` for API credentials or email secrets if they are not set in the process environment. The CLI reads `configs/config.yaml` from the current working directory, so a globally installed `imgen` binary is not enough by itself; the caller still needs a config cwd.
 
 ## OpenClaw doctor
 

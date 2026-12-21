@@ -18,12 +18,20 @@ scheduler:
   max_attempts: 3 # 总尝试次数；3 表示首次尝试加最多两次重试
 
 backend:
-  type: built_in_codex # 使用本机 Codex CLI 调用内置 $imagegen
+  type: built_in_codex # 默认 Codex CLI。可选 openai 或 relay，鉴权信息见 .example.env
+  openai:
+    model: gpt-image-2.6-sunburst
+    quality: "" # 为空时交给提供方决定
+    size: "" # 例如 1024x1024
+  relay:
+    model: gpt-image-2 # 改为服务商登记的模型名
+    quality: ""
+    size: ""
   command: codex # Codex CLI 命令名或可执行文件路径
   model: "" # 为空时使用 Codex CLI 默认模型；需要固定模型时再填写
   reasoning_effort: "" # 为空时继承 Codex CLI 配置；可按模型支持情况填写 medium、high、xhigh、max 等
   cwd: "" # Codex CLI 工作目录；为空时使用当前进程工作目录
-  timeout: 300s # 单次 Codex/imagegen 调用超时时间
+  timeout: 300s # 单次 Codex 或 Images API 调用超时时间
   delivery_dir: "" # 可选：生成后复制图片到该目录；OpenClaw/TG 可指向其允许发送的 workspace/media 目录
   delivery_max_files: 200 # delivery_dir 非空时最多保留的投递文件数；0 表示不自动清理
   cleanup_source_thread_dir: false # delivery_dir 非空且复制成功后，是否删除 Codex generated_images 中本次图片所在的 thread 目录

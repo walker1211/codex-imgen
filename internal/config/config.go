@@ -33,7 +33,15 @@ type SchedulerConfig struct {
 	MaxAttempts           int           `yaml:"max_attempts"`
 }
 
+type ImageOptions struct {
+	Model   string `yaml:"model"`
+	Quality string `yaml:"quality"`
+	Size    string `yaml:"size"`
+}
+
 type BackendConfig struct {
+	OpenAI                 ImageOptions  `yaml:"openai"`
+	Relay                  ImageOptions  `yaml:"relay"`
 	Type                   string        `yaml:"type"`
 	Command                string        `yaml:"command"`
 	Model                  string        `yaml:"model"`
@@ -109,6 +117,8 @@ func Default() Config {
 		},
 		Backend: BackendConfig{
 			Type:             "built_in_codex",
+			OpenAI:           ImageOptions{Model: "gpt-image-2.6-sunburst"},
+			Relay:            ImageOptions{Model: "gpt-image-2"},
 			Command:          "codex",
 			Timeout:          300 * time.Second,
 			DeliveryMaxFiles: 200,

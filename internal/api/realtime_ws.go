@@ -177,10 +177,10 @@ func (h *realtimeWSHandler) runItem(ctx context.Context, req RealtimeStartReques
 		})
 		cancel()
 		if err != nil {
-			sendRealtimeWorkerEvent(ctx, events, realtimeWorkerEvent{event: RealtimeEvent{Type: "item.failed", SessionID: sessionID, ItemID: item.ID, Index: itemIndex, Error: realtimeItemFailureMessage(err), Retryable: true}, complete: true})
+			sendRealtimeWorkerEvent(ctx, events, realtimeWorkerEvent{event: RealtimeEvent{Type: "item.failed", SessionID: sessionID, ItemID: item.ID, Index: itemIndex, Error: realtimeItemFailureMessage(err), Retryable: index == 0 && !errors.Is(err, backend.ErrImagesAPI)}, complete: true})
 			return
 		}
-		if !sendRealtimeWorkerEvent(ctx, events, realtimeWorkerEvent{event: RealtimeEvent{Type: "image.completed", SessionID: sessionID, ItemID: item.ID, Index: index, Path: result.Path, URI: result.URI, MIME: mimeForPath(result.Path)}}) {
+		if !sendRealtimeWorkerEvent(ctx, events, realtimeWorkerEvent{event: RealtimeEvent{Type: "image.completed", SessionID: sessionID, ItemID: item.ID, Index: index, Path: result.Path, URI: result.URI, MIME: mimeForPath(result.Path), Usage: result.Usage}}) {
 			return
 		}
 	}
@@ -389,6 +389,9 @@ func realtimeEventPayload(event RealtimeEvent) map[string]any {
 		payload["path"] = event.Path
 		payload["uri"] = event.URI
 		payload["mime"] = event.MIME
+		if event.Usage != nil {
+			payload["usage"] = event.Usage
+		}
 	case "item.failed":
 		payload["item_id"] = event.ItemID
 		payload["index"] = event.Index

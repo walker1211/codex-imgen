@@ -6,6 +6,8 @@
 
 `codex-imgen` 是独立社区工具，不隶属于 OpenAI，也不是 OpenAI 官方项目。
 
+除了默认的 Codex 路径，还支持[直连 OpenAI 或使用兼容中转](#可选的-images-api-后端)。
+
 ## 为什么用 codex-imgen？
 
 Codex CLI 本身已经有图像生成能力。`codex-imgen` 关注的是它外面的工程化工作流：
@@ -50,7 +52,7 @@ OpenClaw/TG 投递可以把生成图片作为原图文件发送，并为每个�
 tar -xzf codex-imgen_<tag>_<os>_<arch>.tar.gz
 cd codex-imgen_<tag>_<os>_<arch>
 cp configs/config.example.yaml configs/config.yaml
-# 可选：仅在启用邮件 secret 时需要
+# 可选，用于 API 凭据或邮件配置，已有 .env 请跳过
 cp .example.env .env
 ./imgen --help
 ```
@@ -61,13 +63,13 @@ Release 归档包含 `imgen`、`skill-sync` 二进制、`.agents/skills/imgen`�
 
 #### 方式二：从源码构建
 
-需要 Go 环境，以及已登录可用的 Codex CLI。
+需要 Go 环境。使用默认后端时还需要已登录的 Codex CLI。
 
 ```bash
 git clone https://github.com/walker1211/codex-imgen.git
 cd codex-imgen
 cp configs/config.example.yaml configs/config.yaml
-# 可选：仅在启用邮件 secret 时需要
+# 可选，用于 API 凭据或邮件配置，已有 .env 请跳过
 cp .example.env .env
 bash ./build.sh
 ./imgen --help
@@ -216,7 +218,7 @@ email:
 - `realtime.max_count_per_item`：单个 realtime item 最多生成多少张图。
 - `realtime.item_timeout`：单个 realtime item 默认生成超时；realtime 不再有独立 backend 全局队列。
 - `realtime.max_item_timeout`：客户端 `timeout_ms` 允许的最大值；通常与 `item_timeout` 保持一致即可。
-- `backend.type`：生成后端类型；当前使用 `built_in_codex`。
+- `backend.type`：生成后端类型；默认 `built_in_codex`，也支持 `openai` 和 `relay`。
 - `backend.command`：Codex CLI 命令，默认 `codex`；当前内置 backend 要求该命令支持 `exec --json`。
 - `backend.model`：传给 Codex CLI 的模型名；为空时由配置的 Codex backend 使用默认模型。
 - `backend.reasoning_effort`：可选的 Codex 推理档位，以单次调用配置覆盖的方式传入；为空时继承 Codex CLI 配置，具体支持值取决于所选模型。
@@ -237,6 +239,31 @@ email:
 - `email.retry_wait_time`：邮件发送失败后的重试间隔。
 - `email.use_proxy`：邮件代理开关；当前 SMTP 发送暂不支持代理，设为 `true` 会返回配置错误。
 - `.env` 中的 `EMAIL_SMTP_AUTH_CODE`：SMTP 授权码或密码；启用邮件时必填。
+
+## 可选的 Images API 后端
+
+默认仍由 Codex CLI 调用 `$imagegen`。需要固定图像模型或使用自己的服务商时，可在本机 `.env` 或进程环境中配置相应渠道。两条渠道分别读取凭据，互不回退。
+
+| `--backend` | 本机设置 | 默认请求模型 |
+| --- | --- | --- |
+| `built_in_codex` | 已登录的 Codex CLI | 沿用 Codex 工具 |
+| `openai` | `IMGEN_OPENAI_API_KEY` | `gpt-image-2.6-sunburst` |
+| `relay` | `IMGEN_RELAY_BASE_URL` 和 `IMGEN_RELAY_API_KEY` | `gpt-image-2` |
+
+**作者维护的中转服务**（可选）支持文生图和图生图。已有该服务令牌的用户可选择 `relay`，按服务端策略优先使用 Image 2.6 Sunburst，额度用完时可回退到普通版。请求的模型名称不保证实际命中的渠道。提示词和参考图会经过所选中转，费用及可用模型由服务商决定。也可以使用其他兼容服务或直连官方。
+
+```sh
+./imgen --backend openai --quality low --size 1024x1024 --json "浅蓝背景上的橙色纸船"
+./imgen --backend relay --image ./boat.png --quality high --json "保留构图，把纸船改成绿色"
+./imgen serve --backend relay
+```
+
+- 用 `backend.type` 选择默认后端，用 `backend.openai` 或 `backend.relay` 设置 `model`、`quality`、`size`。运行时可用 `--image-model`、`--quality`、`--size` 覆盖。请按渠道选择支持的参数。原有 `backend.model`、推理强度和 Codex 提示词前缀只用于 Codex。
+- 中转基础地址可带或不带末尾的 `/v1`。需要 HTTPS，仅本机回环 IP 可用 HTTP。兼容服务须支持 Bearer 认证、JSON 文生图和 multipart 图生图，并返回单张 PNG 的 `data[0].b64_json`。本地参考图支持 PNG、JPEG、WebP，上传合计限制约 32 MiB。
+- 每张图发一个非流式请求。付费请求失败或超时不自动重发，重新提交前请先核对账单。同步 `--json` 及任务查询的 `images[].usage` 仅展示上游提供的 token 数。图片存入 `backend.delivery_dir`，未配置时存入数据目录的 `images/`。API 文件不会按 Codex 投递文件数自动清理。
+- 中转地址和令牌需一起设置在进程环境中，或一起写入同一份本机 `.env`。同步批量请求部分失败时退出码非零，已完成的文件路径和用量仍在 JSON 中，只需检查失败项。
+- API 后端的 `serve` 还需独立的 `IMGEN_SERVICE_TOKEN`（至少 24 个字符，建议使用随机生成的长令牌）。在本机服务和客户端设置相同值，勿复用任何上游 Key。CLI 自动传递，直接访问 HTTP 和 WebSocket 时使用 Bearer 认证。同步模式无需本地服务令牌。
+- 服务模式在启动时选定渠道，只监听回环 IP，不允许调用者传入地址或密钥。`submit` 沿用服务端设置，实时请求的参考图必须在配置的图片暂存目录内。请勿将本地服务转发到公网。
 
 ## 同步文生图
 

@@ -17,6 +17,7 @@ import (
 	"github.com/walker1211/codex-imgen/internal/codex"
 	"github.com/walker1211/codex-imgen/internal/logutil"
 	"github.com/walker1211/codex-imgen/internal/notify"
+	"github.com/walker1211/codex-imgen/internal/result"
 	"github.com/walker1211/codex-imgen/internal/store"
 )
 
@@ -315,6 +316,10 @@ func (s *Service) runJobImage(ctx context.Context, job store.Job, index int, pro
 				s.failImage(job.JobID, index)
 				return
 			}
+			if generated.Usage != nil {
+				detail, _ := json.Marshal(generated.Usage)
+				s.recordImageAttemptPhase(job.JobID, index, attempt, attemptStarted, store.UsagePhase, finishedAt, string(detail))
+			}
 			logutil.Printf("image attempt succeeded job_id=%s image_index=%d attempt=%d path=%s", job.JobID, index, attempt, generated.Path)
 			if err := s.Store.UpdateImageResult(context.Background(), job.JobID, index, "done", generated.Path, generated.URI); err != nil {
 				if ctx.Err() != nil {
@@ -325,7 +330,11 @@ func (s *Service) runJobImage(ctx context.Context, job store.Job, index int, pro
 				return
 			}
 			logutil.Printf("image completed job_id=%s image_index=%d path=%s", job.JobID, index, generated.Path)
-			payload, _ := json.Marshal(map[string]any{"status": "done", "path": generated.Path, "uri": generated.URI})
+			event := map[string]any{"status": "done", "path": generated.Path, "uri": generated.URI}
+			if generated.Usage != nil {
+				event["usage"] = generated.Usage
+			}
+			payload, _ := json.Marshal(event)
 			s.publish(notify.Event{Type: "image.completed", JobID: job.JobID, Index: index, Status: "done", Path: generated.Path, Payload: payload})
 			return
 		}
@@ -419,17 +428,24 @@ func (s *Service) GetJob(jobID string) (api.JobStatus, error) {
 	if err != nil {
 		return api.JobStatus{}, err
 	}
-	result := api.JobStatus{JobID: job.JobID, Status: job.Status, Count: job.EffectiveCount}
+	status := api.JobStatus{JobID: job.JobID, Status: job.Status, Count: job.EffectiveCount}
 	for _, image := range images {
-		result.Images = append(result.Images, api.JobImage{Index: image.ImageIndex, Status: image.Status, Path: image.Path, URI: image.URI})
+		item := api.JobImage{Index: image.ImageIndex, Status: image.Status, Path: image.Path, URI: image.URI}
+		if image.UsageJSON != "" && image.Status == "done" {
+			var usage result.ImageUsage
+			if json.Unmarshal([]byte(image.UsageJSON), &usage) == nil {
+				item.Usage = &usage
+			}
+		}
+		status.Images = append(status.Images, item)
 		if image.Status == "done" {
-			result.Completed++
+			status.Completed++
 		}
 		if image.Status == "failed" || image.Status == "cancelled" {
-			result.Failed++
+			status.Failed++
 		}
 	}
-	return result, nil
+	return status, nil
 }
 
 func (s *Service) ListJobs(limit int) ([]api.JobSummary, error) {

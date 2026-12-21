@@ -11,11 +11,12 @@ import (
 )
 
 type LocalEngine struct {
-	Generator   backend.Generator
-	Prefix      string
-	Prelude     string
-	MaxAttempts int
-	RetryDelays []time.Duration
+	PreservePaidResults bool
+	Generator           backend.Generator
+	Prefix              string
+	Prelude             string
+	MaxAttempts         int
+	RetryDelays         []time.Duration
 }
 
 func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Result, error) {
@@ -34,35 +35,64 @@ func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Resul
 	images := make([]result.ImageResult, req.Count)
 	sem := make(chan struct{}, req.Concurrency)
 	errCh := make(chan error, 1)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	dispatch, stop := context.WithCancel(ctx)
+	defer stop()
+	// Stop scheduling on failure. Already submitted paid requests can still
+	// produce usable results, so let those finish under the caller's context.
+	requestCtx := dispatch
+	if e.PreservePaidResults {
+		requestCtx = ctx
+	}
 	var wg sync.WaitGroup
-	for i := 0; i < req.Count; i++ {
-		index := i
+	for i := range req.Count {
+		select {
+		case sem <- struct{}{}:
+		case <-dispatch.Done():
+			break
+		}
+		if dispatch.Err() != nil {
+			break
+		}
 		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
 			defer func() { <-sem }()
-			generated, err := e.generateWithRetry(ctx, prompt, req.Images)
+			generated, err := e.generateWithRetry(requestCtx, prompt, req.Images)
 			if err != nil {
+				images[i] = result.ImageResult{Index: i + 1, Status: "failed", Error: err.Error()}
 				select {
 				case errCh <- err:
-					cancel()
+					stop()
 				default:
 				}
 				return
 			}
-			images[index] = result.ImageResult{Index: index + 1, Status: "done", Path: generated.Path, URI: generated.URI}
+			images[i] = result.ImageResult{Index: i + 1, Status: "done", Path: generated.Path, URI: generated.URI, Usage: generated.Usage}
 		})
 	}
 	wg.Wait()
 	select {
 	case err := <-errCh:
-		return result.Result{}, err
+		if !e.PreservePaidResults {
+			return result.Result{}, err
+		}
+		res := result.Result{Status: "failed", Count: req.Count, Images: images, Error: err.Error()}
+		for i := range images {
+			switch images[i].Status {
+			case "done":
+				res.Completed++
+			case "failed":
+				res.Failed++
+			default:
+				images[i] = result.ImageResult{Index: i + 1, Status: "cancelled"}
+			}
+		}
+		if res.Completed > 0 {
+			res.Status = "partial_success"
+		}
+		return res, err
 	default:
+		if ctx.Err() != nil {
+			return result.Result{}, ctx.Err()
+		}
 	}
 	return result.Result{OK: true, Prompt: req.Prompt, Status: "completed", Count: req.Count, Completed: len(images), Images: images}, nil
 }
