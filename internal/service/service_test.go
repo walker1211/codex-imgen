@@ -946,3 +946,27 @@ func TestServiceRunJobPassesImagesToGenerator(t *testing.T) {
 		t.Fatalf("images = %v", gen.images)
 	}
 }
+
+type timedOutGeneration struct{}
+
+func (timedOutGeneration) Generate(context.Context, backend.GenerateRequest) (backend.GenerateResult, error) {
+	return backend.GenerateResult{}, fmt.Errorf("uncertain result: %w", context.DeadlineExceeded)
+}
+
+func TestJobDoesNotReplayTimeout(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "imgen.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := Service{Store: db, Generator: timedOutGeneration{}, MaxAttempts: 3, RetryDelays: []time.Duration{0}}
+	job, err := s.CreateJob(api.CreateJobRequest{Prompt: "test", Count: 1, Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForJobStatus(t, &s, job.JobID, "failed")
+	attempts, err := db.ListImageAttempts(t.Context(), job.JobID)
+	if err != nil || len(attempts) != 1 || attempts[0].Status != "failed" {
+		t.Fatalf("attempts=%d, err=%v", len(attempts), err)
+	}
+}

@@ -48,7 +48,7 @@ func ExtractImageResult(output string, codexHome string) (ImageResult, error) {
 	}
 
 	if codexHome != "" {
-		if threadID := extractThreadID(lines); threadID != "" {
+		if threadID := ThreadID(output); threadID != "" {
 			if result, err := imageResultFromThreadDirectory(codexHome, threadID); err == nil {
 				return result, nil
 			}
@@ -83,8 +83,8 @@ func extractLastAgentMessage(lines []string) string {
 	return message
 }
 
-func extractThreadID(lines []string) string {
-	for _, line := range lines {
+func ThreadID(output string) string {
+	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
 			continue
@@ -94,7 +94,7 @@ func extractThreadID(lines []string) string {
 		if err := json.Unmarshal([]byte(trimmed), &event); err != nil {
 			continue
 		}
-		if event.Type == "thread.started" && event.ThreadID != "" {
+		if event.Type == "thread.started" && filepath.IsLocal(event.ThreadID) && filepath.Base(event.ThreadID) == event.ThreadID && event.ThreadID != "." {
 			return event.ThreadID
 		}
 	}

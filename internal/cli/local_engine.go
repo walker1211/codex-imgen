@@ -106,7 +106,7 @@ func (e LocalEngine) generateWithRetry(ctx context.Context, prompt string, image
 			return generated, nil
 		}
 		lastErr = err
-		if attempt >= attempts {
+		if attempt >= attempts || !backend.Retryable(err) {
 			break
 		}
 		delay := e.retryDelay(attempt)
