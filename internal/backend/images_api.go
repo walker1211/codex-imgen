@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"image/png"
 	"io"
 	"io/fs"
@@ -159,15 +160,23 @@ func transportError(ctx context.Context, err error) error {
 }
 
 func validPNG(raw []byte) bool {
+	return decodePNG(raw) != nil
+}
+
+// Bound the decoded size and verify the full PNG, including compressed data.
+func decodePNG(raw []byte) image.Image {
 	if len(raw) == 0 || len(raw) > maxImageBytes {
-		return false
+		return nil
 	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
-		return false
+		return nil
 	}
-	_, err = png.Decode(bytes.NewReader(raw))
-	return err == nil
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	return img
 }
 
 func (g *ImagesAPI) body(req GenerateRequest) ([]byte, string, error) {
@@ -177,6 +186,9 @@ func (g *ImagesAPI) body(req GenerateRequest) ([]byte, string, error) {
 	}
 	if g.options.Quality != "" {
 		fields["quality"] = g.options.Quality
+	}
+	if req.Mask != "" && len(req.Images) != 1 {
+		return nil, "", fmt.Errorf("%w: mask requires exactly one image", ErrImagesAPI)
 	}
 	if len(req.Images) == 0 {
 		body, err := json.Marshal(fields)
@@ -193,10 +205,32 @@ func (g *ImagesAPI) body(req GenerateRequest) ([]byte, string, error) {
 	if len(req.Images) > 1 {
 		name = "image[]"
 	}
-	for i, p := range req.Images {
+	files := req.Images
+	if req.Mask != "" {
+		files = []string{req.Images[0], req.Mask}
+	}
+	var bounds image.Rectangle
+	for i, p := range files {
 		data, err := g.readImage(p, maxImageBytes-buf.Len())
 		if err != nil {
 			return nil, "", err
+		}
+		if req.Mask != "" {
+			img := decodePNG(data)
+			if img == nil {
+				return nil, "", fmt.Errorf("%w: masked edits require valid PNGs within the pixel limit", ErrImagesAPI)
+			}
+			if i == 0 {
+				bounds = img.Bounds()
+			} else {
+				name = "mask"
+				if img.Bounds() != bounds {
+					return nil, "", fmt.Errorf("%w: mask dimensions must match the input image", ErrImagesAPI)
+				}
+				if !hasTransparentPixel(img) {
+					return nil, "", fmt.Errorf("%w: mask needs a fully transparent edit region", ErrImagesAPI)
+				}
+			}
 		}
 		media := http.DetectContentType(data)
 		var ext string
@@ -225,6 +259,23 @@ func (g *ImagesAPI) body(req GenerateRequest) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("%w: cannot encode edit", ErrImagesAPI)
 	}
 	return buf.Bytes(), w.FormDataContentType(), nil
+}
+
+// A gray or white mask without transparent pixels leaves nothing to edit.
+func hasTransparentPixel(img image.Image) bool {
+	rgba, ok := img.(image.RGBA64Image)
+	if !ok {
+		return false
+	}
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if rgba.RGBA64At(x, y).A == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (g *ImagesAPI) readImage(path string, limit int) ([]byte, error) {

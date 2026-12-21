@@ -36,6 +36,7 @@ Do not ask for preferences that are not needed to produce a safe minimal command
 - Keep the configured backend unless the user explicitly selects a provider. Use `--backend relay` for an OpenAI-compatible relay and `--backend openai` for a direct Images API call. Never silently switch providers or retry a paid image request after a failure. Check `./imgen --help` for backend support before using these flags.
 - Default one-shot generation, including normal OpenClaw requests, to synchronous `./imgen --json ...` from a discovered config working directory.
 - Use repeated `--image <local-path>` flags for references; URLs are not supported.
+- For a masked edit or outpainting on a selected Images API route, read the masked edits section in `references/imgen-usage.md`. Only pass `--mask` for an intended region edit. For outpainting, prepare the canvas and mask from the original and target aspect ratio when possible. Never switch from Codex to a paid provider just to use a mask.
 - Use `--count N` and `--concurrency M` for quantity while keeping the prompt about one image.
 - Use `submit` only for job management, polling, cancellation, or recovery. Use realtime only for live WebSocket events while `imgen serve` is running.
 - Treat success as returned image paths: text path lines, or `ok: true` with non-empty `images[].path`. Exit code 0 alone is insufficient.

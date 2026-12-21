@@ -78,6 +78,12 @@
       "prompt": "本地 configs/config.yaml 配了 backend.model: gpt-5.6-terra 和 backend.reasoning_effort: high，但 ~/.codex/config.toml 是 model_reasoning_effort = \"max\"。imgen 实际用哪个 effort？skill 会不会再覆盖一次？",
       "expected_output": "Inspect the local imgen config and explain that non-empty backend.reasoning_effort is passed as a per-invocation Codex override, so high overrides the global max for imgen calls. If backend.reasoning_effort is empty, imgen inherits the Codex CLI setting. State that the skill itself does not set or override model/effort, and that backend.model selects the Codex agent invoking imagegen rather than directly naming the image-generation model.",
       "files": []
+    },
+    {
+      "id": 14,
+      "prompt": "我只有一张照片，想走中转保留完整原图，扩成 16:10 壁纸。没有蒙版怎么办？只讲方案。",
+      "expected_output": "Prepare a padded PNG and a matching alpha mask for the added margins. Use one --image and --mask on the synchronous relay CLI. Explain that ordinary --image does not create a mask. Preserve original framing and verify seams. Do not send a paid request.",
+      "files": []
     }
   ]
 }

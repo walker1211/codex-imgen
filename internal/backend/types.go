@@ -20,6 +20,7 @@ type PhaseRecorder func(phase string, occurredAt time.Time, detail string)
 type GenerateRequest struct {
 	Prompt      string
 	Images      []string
+	Mask        string
 	Model       string
 	CWD         string
 	JobID       string

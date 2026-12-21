@@ -294,6 +294,19 @@ Codex CLI and `$imagegen` remain the default. To select an image model or use a 
 - For API-backed `serve`, set the same separate random `IMGEN_SERVICE_TOKEN` of at least 24 characters on the server and its clients. Never reuse a provider key. The CLI sends it automatically. HTTP and WebSocket clients use Bearer authentication. Synchronous calls need no local service token.
 - API-backed servers bind to a loopback IP and select a profile at startup. Clients cannot set endpoints or credentials. `submit` uses the running service's settings. Realtime reference images must be inside the configured staging directory. Keep this local service private.
 
+### Masked edits and outpainting
+
+For a local edit, pass one PNG and a matching PNG mask. Fully transparent pixels mark the area to change. Keep the rest opaque. A black-and-white image without transparency will fail validation.
+
+```bash
+./imgen --backend relay --json --image ./canvas.png --mask ./mask.png \
+  "Extend the scenery into the transparent margins. Keep the original framing."
+```
+
+Use `--backend openai` for direct access. Choose a model and provider that accept masked edits. This flag supports one synchronous input and one output. It is unavailable with built-in Codex, `serve` and `submit`. Ordinary `--image` calls remain unchanged.
+
+For outpainting, first fit the full source onto a larger canvas and mark the added margins transparent in the mask. Both files must have identical pixel dimensions. The CLI validates and sends the pair. With the imgen skill, you can ask the agent to prepare them from an original and a target aspect ratio. A model may still change the protected area. For exact preservation, composite the original back over the result and inspect the seams.
+
 ## Synchronous text-to-image
 
 ```bash

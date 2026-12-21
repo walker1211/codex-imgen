@@ -10,6 +10,31 @@ This reference is platform-neutral. OpenClaw or another local agent can use it t
 
 Only use a paid route selected by the user or already configured. Run `./imgen --json --backend openai --quality low --size 1024x1024 "prompt"` or `./imgen --json --backend relay --image ./ref.png "prompt"`. Both support `--image-model`. The service selects its backend at startup with `serve --backend`. Paid service modes and clients require a separate local `IMGEN_SERVICE_TOKEN`. On partial failure retain completed paths and never retry the batch automatically. Never direct an official key to a relay. Use the local environment variables in `.example.env` without displaying their values. Relay routing may substitute a model according to server policy. Report actual returned usage when available. Do not resend an uncertain request. Prompts and reference images go to the selected provider.
 
+## Masked edits and outpainting
+
+Use this workflow for a requested area edit or background extension on a selected `relay` or `openai` profile. Leave normal reference-image, text-only and Codex calls unchanged. Check `./imgen --help` for `--mask`. Support is synchronous only, with one PNG input and one output. Never attach a mask as a second reference. If the user wants a mask on a backend that cannot send it, explain the limitation before changing routes.
+
+For a supplied mask, verify the dimensions match the input PNG. Fully transparent pixels indicate the area to edit. Opaque pixels protect the rest. Black and white alone do not define transparency. For a local edit with no mask, clarify the region only if ambiguous.
+
+For outpainting with a known target ratio, prepare the files yourself. Preserve the entire source, fit it inside the canvas without cropping, and keep the added margins transparent. When only a resize is needed, resize locally. For example, with ImageMagick 7 and an opaque source, set `src` to the original file and `size` to supported canvas dimensions such as `1536x1024`. Use a private temporary directory and stop on preparation errors.
+
+```bash
+work=$(mktemp -d) || exit 1
+magick "$src" -auto-orient -resize "$size" -gravity center -background none \
+  -extent "$size" -strip "PNG32:$work/canvas.png" || exit 1
+magick "$work/canvas.png" -channel RGB -evaluate set 100% +channel \
+  -strip "PNG32:$work/mask.png" || exit 1
+```
+
+Check that only the intended margins are transparent. If the source already has transparent holes, use an opaque rectangle matching the placed source as the protected region. Use the selected provider and the user's output requirements. This example uses a relay.
+
+```bash
+./imgen --json --backend relay --size "$size" --image "$work/canvas.png" \
+  --mask "$work/mask.png" "Fill only the transparent margins with matching scenery. Keep the entire original frame, scale and perspective."
+```
+
+Inspect the returned file, dimensions, framing and joins. When the original must remain exact, composite the original at its original placement on the returned canvas and feather only the seams. Preserve any paid output, clean up temporary inputs, and never resend automatically.
+
 ## Required local setup
 
 `imgen` has two local requirements:

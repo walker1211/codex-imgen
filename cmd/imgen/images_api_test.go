@@ -1,10 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -157,5 +165,102 @@ func TestLocalCredentialsCannotReuseProviderKeys(t *testing.T) {
 	}
 	if isLocalListener("127.0.0.1:8080@other.invalid") || !isLocalListener("[::1]:8080") {
 		t.Fatal("local endpoint check failed")
+	}
+}
+
+type maskTransport func(*http.Request) (*http.Response, error)
+
+func (f maskTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestMaskedEditProfiles(t *testing.T) {
+	dir := t.TempDir()
+	input := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+	input.SetNRGBA(1, 0, color.NRGBA{R: 200, A: 255})
+	mask := image.NewNRGBA(input.Bounds())
+	mask.SetNRGBA(1, 0, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	paths := map[string]string{}
+	data := map[string][]byte{}
+	for name, img := range map[string]image.Image{"image": input, "mask": mask} {
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		paths[name] = filepath.Join(dir, "private-"+name+".png")
+		data[name] = buf.Bytes()
+		if err := os.WriteFile(paths[name], data[name], 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("IMGEN_OPENAI_API_KEY", "test-openai")
+	t.Setenv("IMGEN_RELAY_API_KEY", "test-relay")
+	t.Setenv("IMGEN_RELAY_BASE_URL", "https://relay.invalid")
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	for _, provider := range []string{"built_in_codex", "openai", "relay"} {
+		t.Run(provider, func(t *testing.T) {
+			args := []string{"--backend", provider, "--image", paths["image"], "--mask", paths["mask"]}
+			if provider != "built_in_codex" {
+				args = append(args, "--quality", "high")
+			}
+			args = append(args, "--json", "fill the gap")
+			cmd, err := cli.ParseCommand(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.Default()
+			cfg.Backend.DeliveryDir = dir
+			gen, err := makeGenerator(dir, &cfg, cmd)
+			if provider == "built_in_codex" {
+				if err == nil {
+					t.Fatal("default backend silently ignored mask")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			http.DefaultTransport = maskTransport(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				defer r.Body.Close()
+				host := "api.openai.com"
+				if provider == "relay" {
+					host = "relay.invalid"
+				}
+				if r.URL.Host != host || r.URL.Path != "/v1/images/edits" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer test-"+provider {
+					t.Error("wrong edit route")
+				}
+				if err := r.ParseMultipartForm(1 << 20); err != nil {
+					return nil, err
+				}
+				defer r.MultipartForm.RemoveAll()
+				if len(r.MultipartForm.File) != 2 || r.FormValue("quality") != "high" || r.FormValue("prompt") != "fill the gap" {
+					t.Error("wrong edit fields")
+				}
+				for key, expected := range data {
+					parts := r.MultipartForm.File[key]
+					if len(parts) != 1 || strings.Contains(parts[0].Filename, "private") || parts[0].Header.Get("Content-Type") != "image/png" {
+						t.Errorf("wrong %s part", key)
+						continue
+					}
+					part, err := parts[0].Open()
+					if err != nil {
+						return nil, err
+					}
+					got, err := io.ReadAll(part)
+					part.Close()
+					if err != nil || !bytes.Equal(got, expected) {
+						t.Errorf("incorrect %s content", key)
+					}
+				}
+				body := "{\"data\":[{\"b64_json\":\"" + base64.StdEncoding.EncodeToString(data["image"]) + "\"}]}"
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			var stdout bytes.Buffer
+			app := cli.App{Stdout: &stdout, Stderr: io.Discard, Engine: cli.LocalEngine{Generator: gen, MaxAttempts: cfg.Scheduler.MaxAttempts}}
+			if code := app.Run(context.Background(), args); code != 0 || calls.Load() != 1 || !strings.Contains(stdout.String(), ".png") {
+				t.Fatal("masked edit failed or replayed")
+			}
+		})
 	}
 }
