@@ -265,7 +265,7 @@ func TestImageFileDetectorCleanupWaitsForInFlightRecord(t *testing.T) {
 		}
 		close(recordEntered)
 		<-releaseRecord
-	})
+	}, nil)
 
 	select {
 	case <-recordEntered:
@@ -321,4 +321,15 @@ func phaseBefore(phases []string, before string, after string) bool {
 		}
 	}
 	return beforeIndex >= 0 && afterIndex >= 0 && beforeIndex < afterIndex
+}
+
+func TestRunnerDeadlineAfterPipesClose(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	start := time.Now()
+	_, err := (Runner{}).Run(t.Context(), Request{Command: "sh", Args: []string{"-c", "exec 1>&- 2>&-; exec sleep 3"}, Timeout: 150 * time.Millisecond})
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
+		t.Fatalf("deadline after stdout/stderr EOF: %v", err)
+	}
 }

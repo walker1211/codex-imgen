@@ -26,6 +26,8 @@ type Request struct {
 	Timeout     time.Duration
 	CodexHome   string
 	RecordPhase PhaseRecorder
+	// CheckImage runs in the detector after a file appears. Return true to stop watching.
+	CheckImage func(threadID string) bool
 }
 
 type RunResult struct {
@@ -100,26 +102,27 @@ func (Runner) Run(ctx context.Context, req Request) (RunResult, error) {
 	var stdoutErr error
 	var stderrErr error
 	wg.Go(func() {
-		stdoutErr = readLines(stdoutPipe, &stdout, stdoutPhaseRecorder(ctx, req.CodexHome, record, addCleanup))
+		stdoutErr = readLines(stdoutPipe, &stdout, stdoutPhaseRecorder(ctx, req, record, addCleanup))
 	})
 	wg.Go(func() {
 		stderrErr = readLines(stderrPipe, &stderr, stderrPhaseRecorder(record))
 	})
 
-	pipesDone := make(chan struct{})
+	// Keep enforcing the deadline even if the child closes both pipes before exiting.
+	done := make(chan error, 1)
 	go func() {
 		wg.Wait()
-		close(pipesDone)
+		done <- cmd.Wait()
 	}()
-
 	var waitErr error
 	select {
-	case <-pipesDone:
-		waitErr = cmd.Wait()
+	case waitErr = <-done:
 	case <-ctx.Done():
 		killErr := killCommandProcess(cmd)
-		waitErr = cmd.Wait()
-		<-pipesDone
+		// Another process may have inherited the descriptors.
+		_ = stdoutPipe.Close()
+		_ = stderrPipe.Close()
+		waitErr = <-done
 		if killErr != nil && !commandProcessDoneError(killErr) {
 			waitErr = errors.Join(ctx.Err(), killErr)
 		} else {
@@ -183,7 +186,7 @@ func readLines(reader io.Reader, output *bytes.Buffer, onLine func(string)) erro
 	}
 }
 
-func startImageFileDetector(ctx context.Context, codexHome string, threadID string, record func(string, string)) context.CancelFunc {
+func startImageFileDetector(ctx context.Context, codexHome string, threadID string, record func(string, string), check func(string) bool) context.CancelFunc {
 	detectorCtx, cancel := context.WithCancel(ctx)
 	if codexHome == "" || !isSinglePathSegment(threadID) {
 		return cancel
@@ -194,20 +197,28 @@ func startImageFileDetector(ctx context.Context, codexHome string, threadID stri
 		defer close(done)
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
+		detected := false
 		for {
 			select {
 			case <-detectorCtx.Done():
 				return
 			default:
 			}
-			if ext, ok := detectImageFile(dir); ok {
-				select {
-				case <-detectorCtx.Done():
-					return
-				default:
+			if !detected {
+				if ext, ok := detectImageFile(dir); ok {
+					if detectorCtx.Err() != nil {
+						return
+					}
 					record("image.file_detected", "ext="+ext)
-					return
+					if check == nil {
+						return
+					}
+					detected = true
+					ticker.Reset(time.Second)
 				}
+			}
+			if detected && check(threadID) {
+				return
 			}
 			select {
 			case <-detectorCtx.Done():
@@ -244,7 +255,8 @@ func detectImageFile(dir string) (string, bool) {
 	return "", false
 }
 
-func stdoutPhaseRecorder(ctx context.Context, codexHome string, record func(string, string), addCleanup func(context.CancelFunc)) func(string) {
+func stdoutPhaseRecorder(ctx context.Context, req Request, record func(string, string), addCleanup func(context.CancelFunc)) func(string) {
+	codexHome := req.CodexHome
 	seenFirst := false
 	seenThread := false
 	seenTurn := false
@@ -276,7 +288,7 @@ func stdoutPhaseRecorder(ctx context.Context, codexHome string, record func(stri
 					}
 					if !startedDetector && codexHome != "" && isSinglePathSegment(event.ThreadID) {
 						startedDetector = true
-						addCleanup(startImageFileDetector(ctx, codexHome, event.ThreadID, record))
+						addCleanup(startImageFileDetector(ctx, codexHome, event.ThreadID, record, req.CheckImage))
 					}
 				}
 				if event.Type == "turn.started" && !seenTurn {

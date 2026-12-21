@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -62,47 +63,92 @@ func (b BuiltinCodex) Generate(ctx context.Context, req GenerateRequest) (Genera
 	if runner == nil {
 		runner = codex.Runner{}
 	}
-	result, err := runner.Run(ctx, codex.Request{
-		Command:   b.command(),
-		Args:      args,
-		Env:       codexEnvironment(),
-		Timeout:   b.timeout(),
-		CodexHome: b.codexHome(),
-		RecordPhase: func(phase string, occurredAt time.Time, detail string) {
-			if req.RecordPhase != nil {
-				req.RecordPhase(phase, occurredAt, detail)
+	started := time.Now()
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	result, err := runner.Run(runCtx, codex.Request{
+		CheckImage: func(threadID string) bool {
+			// Give Codex time to finish its normal response and usage reporting.
+			if _, ok := completedPNG(b.codexHome(), threadID, started, 3*time.Second); !ok {
+				return false
 			}
+			stop()
+			return true
 		},
+		Command:     b.command(),
+		Args:        args,
+		Env:         codexEnvironment(),
+		Timeout:     b.timeout(),
+		CodexHome:   b.codexHome(),
+		RecordPhase: codex.PhaseRecorder(req.RecordPhase),
 	})
-	if err != nil {
-		return GenerateResult{}, fmt.Errorf("codex exec failed: %s", formatCommandError(err, result))
+	if ctx.Err() == context.Canceled {
+		return GenerateResult{}, ctx.Err()
 	}
-	if req.RecordPhase != nil {
-		req.RecordPhase("parser.started", time.Now(), "")
-	}
-	parsed, err := parser.ExtractImageResult(result.Stdout, b.codexHome())
-	if err != nil {
-		if req.RecordPhase != nil {
-			req.RecordPhase("parser.failed", time.Now(), "error_len="+strconv.Itoa(len(err.Error())))
+	var parsed parser.ImageResult
+	var recovered recoveredPNG
+	if runCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		// Recheck after the process has stopped, including files completed just before timeout.
+		var ok bool
+		recovered, ok = completedPNG(b.codexHome(), parser.ThreadID(result.Stdout), started, 0)
+		if !ok {
+			if errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
+				return GenerateResult{}, fmt.Errorf("codex exec: %w; check generated images before retrying", context.DeadlineExceeded)
+			}
+			return GenerateResult{}, fmt.Errorf("%w: image changed before delivery", ErrNoRetry)
 		}
-		return GenerateResult{}, err
+		parsed = recovered.ImageResult
+		if req.RecordPhase != nil {
+			req.RecordPhase("image.recovered", time.Now(), "")
+		}
+		if b.DeliveryDir == "" && !recovered.unchanged() {
+			return GenerateResult{}, fmt.Errorf("%w: source image changed", ErrNoRetry)
+		}
+	} else if err != nil {
+		if _, ok := completedPNG(b.codexHome(), parser.ThreadID(result.Stdout), started, 0); ok {
+			return GenerateResult{}, fmt.Errorf("%w: codex failed after saving an image", ErrNoRetry)
+		}
+		return GenerateResult{}, fmt.Errorf("codex exec failed: %s", formatCommandError(err, result))
+	} else {
+		if req.RecordPhase != nil {
+			req.RecordPhase("parser.started", time.Now(), "")
+		}
+		parsed, err = parser.ExtractImageResult(result.Stdout, b.codexHome())
+		if err != nil {
+			if req.RecordPhase != nil {
+				req.RecordPhase("parser.failed", time.Now(), "error_len="+strconv.Itoa(len(err.Error())))
+			}
+			return GenerateResult{}, err
+		}
+		if req.RecordPhase != nil {
+			req.RecordPhase("parser.completed", time.Now(), "path_len="+strconv.Itoa(len(parsed.Path)))
+		}
 	}
-	if req.RecordPhase != nil {
-		req.RecordPhase("parser.completed", time.Now(), "path_len="+strconv.Itoa(len(parsed.Path)))
+	if ctx.Err() == context.Canceled {
+		return GenerateResult{}, ctx.Err()
 	}
 	path := parsed.Path
 	uri := parsed.URI
 	if b.DeliveryDir != "" {
-		path, err = copyImageToDeliveryDir(parsed.Path, b.DeliveryDir)
+		if recovered.data != nil {
+			path, err = writeDeliveryImage(parsed.Path, b.DeliveryDir, recovered.data)
+		} else {
+			path, err = copyImageToDeliveryDir(parsed.Path, b.DeliveryDir)
+		}
 		if err != nil {
-			return GenerateResult{}, err
+			return GenerateResult{}, fmt.Errorf("%w: %w", ErrNoRetry, err)
 		}
 		if err := pruneDeliveryDir(b.DeliveryDir, b.DeliveryMaxFiles); err != nil {
-			return GenerateResult{}, err
+			return GenerateResult{}, fmt.Errorf("%w: %w", ErrNoRetry, err)
 		}
 		if b.CleanupSourceThreadDir {
-			if err := cleanupSourceThreadDir(parsed.Path, b.codexHome()); err != nil {
-				return GenerateResult{}, err
+			if recovered.data != nil {
+				err = recovered.cleanup()
+			} else {
+				err = cleanupSourceThreadDir(parsed.Path, b.codexHome())
+			}
+			if err != nil {
+				return GenerateResult{}, fmt.Errorf("%w: %w", ErrNoRetry, err)
 			}
 		}
 		uri = (&url.URL{Scheme: "file", Path: path}).String()
@@ -125,11 +171,15 @@ func codexEnvironment() []string {
 }
 
 func copyImageToDeliveryDir(sourcePath string, deliveryDir string) (string, error) {
-	if err := os.MkdirAll(deliveryDir, 0o755); err != nil {
-		return "", err
-	}
 	content, err := os.ReadFile(sourcePath)
 	if err != nil {
+		return "", err
+	}
+	return writeDeliveryImage(sourcePath, deliveryDir, content)
+}
+
+func writeDeliveryImage(sourcePath, deliveryDir string, content []byte) (string, error) {
+	if err := os.MkdirAll(deliveryDir, 0755); err != nil {
 		return "", err
 	}
 	targetPath := filepath.Join(deliveryDir, deliveryFileName(sourcePath))

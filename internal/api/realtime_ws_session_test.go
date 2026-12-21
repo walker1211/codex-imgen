@@ -303,7 +303,7 @@ func TestRealtimeWebSocketUsesMaxItemTimeoutWhenRequestAndDefaultTimeoutOmitted(
 
 	event := readRealtimeEvent(t, events)
 	assertEventType(t, event, "item.failed")
-	if event.Error != "generation timed out" {
+	if event.Retryable || event.Error != "generation timed out" {
 		t.Fatalf("item.failed error = %q, want sanitized timeout", event.Error)
 	}
 }

@@ -136,3 +136,19 @@ func TestLocalEngineRetriesSyncGenerationUpToMaxAttempts(t *testing.T) {
 		}
 	}
 }
+
+type timedOutGeneration struct{ calls int }
+
+func (g *timedOutGeneration) Generate(context.Context, backend.GenerateRequest) (backend.GenerateResult, error) {
+	g.calls++
+	return backend.GenerateResult{}, context.DeadlineExceeded
+}
+
+func TestLocalEngineDoesNotReplayTimeout(t *testing.T) {
+	g := &timedOutGeneration{}
+	e := LocalEngine{Generator: g, MaxAttempts: 3, RetryDelays: []time.Duration{0}}
+	_, err := e.RunSync(t.Context(), SyncRequest{Prompt: "test", Count: 1})
+	if !errors.Is(err, context.DeadlineExceeded) || g.calls != 1 {
+		t.Fatalf("calls=%d error=%v", g.calls, err)
+	}
+}

@@ -346,6 +346,10 @@ func (s *Service) runJobImage(ctx context.Context, job store.Job, index int, pro
 		if !s.finishFailedImageAttempt(job.JobID, index, attempt, finishedAt, lastError) {
 			return
 		}
+		if !backend.Retryable(err) {
+			attempts = attempt
+			break
+		}
 		if attempt < attempts {
 			delay := s.retryDelay(attempt)
 			logutil.Printf("image retry scheduled job_id=%s image_index=%d next_attempt=%d delay=%s", job.JobID, index, attempt+1, delay)
