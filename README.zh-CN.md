@@ -2,11 +2,46 @@
 
 # codex-imgen
 
-`codex-imgen` 是一个本地优先的 Go CLI 和异步任务服务，用来把 Codex CLI 内置的 `$imagegen` 能力变成可脚本化、可排队、可查询、可集成的图像生成工作流。
+用一条命令生成或编辑图片。默认调用 Codex，也支持 OpenAI Images API 和兼容中转。
 
-`codex-imgen` 是独立社区工具，不隶属于 OpenAI，也不是 OpenAI 官方项目。
+[安装](#安装)　·　[文生图](#同步文生图)　·　[图生图](#同步图生图)　·　[Images API](#可选的-images-api-后端)　·　[服务模式](#服务模式)
 
-除了默认的 Codex 路径，还支持[直连 OpenAI 或使用兼容中转](#可选的-images-api-后端)。
+## 一张原图，两种扩图效果
+
+把插画扩成 **16∶10 的 Mac 壁纸**。保留原有构图，只补画左右两侧，右边给桌面图标留白。
+
+<p align="center">
+  <a href="./docs/assets/wallpaper/original.jpg"><img width="36%" src="./docs/assets/wallpaper/original.jpg" alt="原图"></a><br>
+  <sub>原图 · 1400 × 992</sub>
+</p>
+
+<p align="center">
+  <a href="./docs/assets/wallpaper/standard.webp"><img width="49%" src="./docs/assets/wallpaper/standard.webp" alt="gpt-image-2.0"></a>
+  <a href="./docs/assets/wallpaper/sunburst.webp"><img width="49%" src="./docs/assets/wallpaper/sunburst.webp" alt="gpt-image-2.6-sunburst"></a><br>
+  <sub>← gpt-image-2.0　 ·　 2880 × 1800　 ·　 gpt-image-2.6-sunburst →</sub>
+</p>
+
+两次用的提示词、输入图和蒙版完全相同。左图保留大片白色逆光，右图补出了更多枝叶和屋梁。
+
+<details>
+<summary>查看两张图共用的英文提示词和生成参数</summary>
+
+左图通过 OAuth 生成，中转请求使用的模型名是 `gpt-image-2`。右图由中转路由至 `gpt-image-2.6-sunburst`。
+
+两次画质均为 `high`。点击图片可查看原尺寸。两次都通过中转请求 2944 × 1840，左图返回 1586 × 992，右图返回 2944 × 1840。上图是分别融合边缘、等比缩放后的成品。两张成品都以相同质量压缩为 WebP，保留完整分辨率。
+
+> Outpaint just the two transparent vertical side margins of this 16:10 wide summer desktop wallpaper. Match the existing hand-drawn anime background painting precisely, with fine dark linework, deep teal cool shadows, and strong warm white sun bloom. Keep the exact center image at its current scale, position and framing. Do not redraw the existing character or extend the figure. Add background scenery ONLY. On the left continue the wood roof and railing into deep shade with dark green leafy trees, staying aligned at the join. On the right carry the roof beams and perspective through the edge into luminous backlit trees and soft mint foliage. Preserve the light direction, dappled shadows and brush texture. Keep the right quiet and uncluttered for desktop icons. No people or body parts in the newly painted areas, no new objects, no borders, mirrored edges, duplicated structures, text, signage or watermark. Fill the entire canvas edge to edge.
+
+</details>
+
+<details>
+<summary>查看 OpenClaw / Telegram 原图投递演示</summary>
+
+OpenClaw/TG 投递可以把生成图片作为原图文件发送，并为每个结果保留 caption。
+
+![OpenClaw Telegram 原图投递演示](./docs/assets/openclaw-telegram-delivery-demo.png)
+
+</details>
 
 ## 为什么用 codex-imgen？
 
@@ -35,12 +70,6 @@ Codex CLI 本身已经有图像生成能力。`codex-imgen` 关注的是它外�
 | WebSocket 事件 | 不支持 | 支持 |
 | agent/service 集成 | 手动处理 | 支持 |
 | 本地 YAML 配置 | 不支持 | 支持 |
-
-## 演示
-
-OpenClaw/TG 投递可以把生成图片作为原图文件发送，并为每个结果保留 caption。
-
-![OpenClaw Telegram 原图投递演示](./docs/assets/openclaw-telegram-delivery-demo.png)
 
 ## 安装
 
@@ -426,3 +455,8 @@ bash ./build.sh
 ./imgen --help
 ./imgen --json "生成一张 Q 版小龙吉祥物，白底，单图"
 ```
+
+
+---
+
+`codex-imgen` 是独立社区工具，不隶属于 OpenAI，也不是 OpenAI 官方项目。
