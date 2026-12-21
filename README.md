@@ -2,11 +2,46 @@
 
 # codex-imgen
 
-`codex-imgen` is a local-first Go CLI and async job service for Codex CLI `$imagegen`. It turns Codex image generation into a scriptable workflow for text-to-image, image-to-image, batch-style generation, job tracking, and agent/service integration.
+Generate or edit images from the command line. Use Codex by default, or connect to the OpenAI Images API or a compatible relay.
 
-`codex-imgen` is an independent community tool and is not affiliated with OpenAI.
+[Install](#installation)　·　[Generate](#synchronous-text-to-image)　·　[Edit](#synchronous-image-to-image)　·　[Images API](#optional-images-api-backend)　·　[Service](#service-mode)
 
-You can also [connect to OpenAI or a compatible relay](#optional-images-api-backend).
+## One image, two outpainting results
+
+Turn an illustration into a **16:10 Mac wallpaper**. Extend the background on both sides and leave room for desktop icons on the right.
+
+<p align="center">
+  <a href="./docs/assets/wallpaper/original.jpg"><img width="36%" src="./docs/assets/wallpaper/original.jpg" alt="Original"></a><br>
+  <sub>Original · 1400 × 992</sub>
+</p>
+
+<p align="center">
+  <a href="./docs/assets/wallpaper/standard.webp"><img width="49%" src="./docs/assets/wallpaper/standard.webp" alt="gpt-image-2.0"></a>
+  <a href="./docs/assets/wallpaper/sunburst.webp"><img width="49%" src="./docs/assets/wallpaper/sunburst.webp" alt="gpt-image-2.6-sunburst"></a><br>
+  <sub>← gpt-image-2.0　 ·　 2880 × 1800　 ·　 gpt-image-2.6-sunburst →</sub>
+</p>
+
+Both used the same prompt, source and mask. The left keeps the bright backlight, while the right adds foliage and roof detail.
+
+<details>
+<summary>View the shared prompt and generation settings</summary>
+
+The left image used OAuth with the request model `gpt-image-2`. The relay routed the right image to `gpt-image-2.6-sunburst`.
+
+Both used `high` quality. Click any image to view it at full size. Both requests went through the relay at 2944 × 1840. The left request returned 1586 × 992 and the right returned 2944 × 1840. The finished wallpapers above include edge blending and proportional resizing. Both use the same WebP quality setting at full resolution.
+
+> Outpaint just the two transparent vertical side margins of this 16:10 wide summer desktop wallpaper. Match the existing hand-drawn anime background painting precisely, with fine dark linework, deep teal cool shadows, and strong warm white sun bloom. Keep the exact center image at its current scale, position and framing. Do not redraw the existing character or extend the figure. Add background scenery ONLY. On the left continue the wood roof and railing into deep shade with dark green leafy trees, staying aligned at the join. On the right carry the roof beams and perspective through the edge into luminous backlit trees and soft mint foliage. Preserve the light direction, dappled shadows and brush texture. Keep the right quiet and uncluttered for desktop icons. No people or body parts in the newly painted areas, no new objects, no borders, mirrored edges, duplicated structures, text, signage or watermark. Fill the entire canvas edge to edge.
+
+</details>
+
+<details>
+<summary>See original-file delivery in OpenClaw and Telegram</summary>
+
+OpenClaw/TG delivery can send generated images as original files, with captions preserved for each result.
+
+![OpenClaw Telegram original-file delivery demo](./docs/assets/openclaw-telegram-delivery-demo.png)
+
+</details>
 
 ## Why codex-imgen?
 
@@ -35,12 +70,6 @@ If you only need one image once, native `codex exec` is enough. If you need repe
 | WebSocket events | no | yes |
 | Agent/service integration | manual | yes |
 | Local YAML config | no | yes |
-
-## Demo
-
-OpenClaw/TG delivery can send generated images as original files, with captions preserved for each result.
-
-![OpenClaw Telegram original-file delivery demo](./docs/assets/openclaw-telegram-delivery-demo.png)
 
 ## Installation
 
@@ -426,3 +455,8 @@ When changing CLI flags, config loading, or README content, also verify:
 ./imgen --help
 ./imgen --json "Generate a cute baby dragon mascot, white background, single image"
 ```
+
+
+---
+
+`codex-imgen` is an independent community tool and is not affiliated with OpenAI.
