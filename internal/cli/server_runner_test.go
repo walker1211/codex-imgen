@@ -5,20 +5,25 @@ import (
 	"time"
 )
 
-type stubMaintenanceRunner struct{ called bool }
+type stubMaintenanceRunner struct{ called chan struct{} }
 
 func (s *stubMaintenanceRunner) RunOnce() error {
-	s.called = true
+	select {
+	case s.called <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
 func TestHTTPServerRunnerStartsMaintenanceLoop(t *testing.T) {
-	runner := HTTPServerRunner{Maintenance: &stubMaintenanceRunner{}, MaintenanceInterval: 10 * time.Millisecond}
+	stub := &stubMaintenanceRunner{called: make(chan struct{}, 1)}
+	runner := HTTPServerRunner{Maintenance: stub, MaintenanceInterval: 10 * time.Millisecond}
 	stop := make(chan struct{})
+	defer close(stop)
 	go runner.startMaintenance(stop)
-	time.Sleep(30 * time.Millisecond)
-	close(stop)
-	if !runner.Maintenance.(*stubMaintenanceRunner).called {
+	select {
+	case <-stub.called:
+	case <-time.After(2 * time.Second):
 		t.Fatal("expected maintenance runner to be called")
 	}
 }

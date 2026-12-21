@@ -6,6 +6,8 @@
 
 `codex-imgen` is an independent community tool and is not affiliated with OpenAI.
 
+You can also [connect to OpenAI or a compatible relay](#optional-images-api-backend).
+
 ## Why codex-imgen?
 
 Codex CLI already has image generation. `codex-imgen` focuses on the engineering layer around it:
@@ -50,7 +52,7 @@ Download the archive for your OS/arch from [GitHub Releases](https://github.com/
 tar -xzf codex-imgen_<tag>_<os>_<arch>.tar.gz
 cd codex-imgen_<tag>_<os>_<arch>
 cp configs/config.example.yaml configs/config.yaml
-# Optional, only needed when email secrets are enabled:
+# Optional for API credentials or email settings, skip if .env already exists
 cp .example.env .env
 ./imgen --help
 ```
@@ -61,13 +63,13 @@ Release archives include the `imgen` and `skill-sync` binaries, `.agents/skills/
 
 #### Option 2: Build from source
 
-Requires Go and a logged-in Codex CLI.
+Requires Go. The default backend also needs a signed-in Codex CLI.
 
 ```bash
 git clone https://github.com/walker1211/codex-imgen.git
 cd codex-imgen
 cp configs/config.example.yaml configs/config.yaml
-# Optional, only needed when email secrets are enabled:
+# Optional for API credentials or email settings, skip if .env already exists
 cp .example.env .env
 bash ./build.sh
 ./imgen --help
@@ -216,7 +218,7 @@ Configuration fields:
 - `realtime.max_count_per_item`: maximum image count per realtime item.
 - `realtime.item_timeout`: default timeout for one realtime item; realtime no longer has its own backend global queue.
 - `realtime.max_item_timeout`: maximum client `timeout_ms`; usually keep it equal to `item_timeout`.
-- `backend.type`: generation backend type. Currently use `built_in_codex`.
+- `backend.type`: generation backend type. Defaults to `built_in_codex`. Also accepts `openai` and `relay`.
 - `backend.command`: Codex CLI command. Defaults to `codex`; the built-in backend currently requires this command to support `exec --json`.
 - `backend.model`: model name passed to Codex CLI. If empty, the configured Codex backend chooses its default model.
 - `backend.reasoning_effort`: optional Codex reasoning effort passed as a per-invocation config override. If empty, the Codex CLI configuration is inherited; supported values depend on the selected model.
@@ -237,6 +239,31 @@ Configuration fields:
 - `email.retry_wait_time`: wait duration between failed email attempts.
 - `email.use_proxy`: email proxy switch. SMTP proxying is not supported yet; setting this to `true` returns a config error.
 - `.env` `EMAIL_SMTP_AUTH_CODE`: SMTP auth code or password. Required when email is enabled.
+
+## Optional Images API backend
+
+Codex CLI and `$imagegen` remain the default. To select an image model or use a different provider, configure the relevant variables in your local `.env` or process environment. The two API profiles use separate credentials and never fall back to one another.
+
+| `--backend` | Local settings | Default request model |
+| --- | --- | --- |
+| `built_in_codex` | Signed-in Codex CLI | Codex tool default |
+| `openai` | `IMGEN_OPENAI_API_KEY` | `gpt-image-2.6-sunburst` |
+| `relay` | `IMGEN_RELAY_BASE_URL` and `IMGEN_RELAY_API_KEY` | `gpt-image-2` |
+
+**Author-maintained relay service** (optional) supports generation and edits. Existing users can select `relay` with their service token. The service can route eligible requests to Image 2.6 Sunburst and fall back to standard generation when limits are reached. The requested model alone does not prove which route served a request. Your chosen relay receives prompts and reference images and sets its own pricing and model availability. You can also use another compatible provider or connect directly to OpenAI.
+
+```sh
+./imgen --backend openai --quality low --size 1024x1024 --json "Orange paper sailboat on a pale blue background"
+./imgen --backend relay --image ./boat.png --quality high --json "Keep the composition and make the boat green"
+./imgen serve --backend relay
+```
+
+- Set `backend.type` for the default. Each of `backend.openai` and `backend.relay` accepts `model`, `quality` and `size`. Override them with `--image-model`, `--quality` or `--size` according to provider support. Agent model, reasoning effort and Codex prompt wrappers apply only to Codex.
+- Use an HTTPS relay base with or without a trailing `/v1`. HTTP is allowed only on loopback IPs. The service must accept Bearer auth, JSON generations and multipart edits, returning one PNG in `data[0].b64_json`. Use local PNG, JPEG or WebP references up to roughly 32 MiB combined.
+- Each output uses a single non-streaming request. API failures and timeouts are never automatically replayed. Check billing before resubmitting. Sync JSON and job lookups include `images[].usage` when supplied by the upstream. Files go to `backend.delivery_dir` or the data directory's `images/` folder. The Codex delivery file limit does not prune API outputs.
+- Keep the relay address and key together in the process environment or together in the local `.env`. A partial batch exits with a nonzero status and includes the completed paths and usage in JSON. Check failed items before retrying.
+- For API-backed `serve`, set the same separate random `IMGEN_SERVICE_TOKEN` of at least 24 characters on the server and its clients. Never reuse a provider key. The CLI sends it automatically. HTTP and WebSocket clients use Bearer authentication. Synchronous calls need no local service token.
+- API-backed servers bind to a loopback IP and select a profile at startup. Clients cannot set endpoints or credentials. `submit` uses the running service's settings. Realtime reference images must be inside the configured staging directory. Keep this local service private.
 
 ## Synchronous text-to-image
 
@@ -267,7 +294,7 @@ Notes:
 
 - Only local file paths are supported in this version. URLs and uploads are not supported.
 - Synchronous `run` and asynchronous `submit` use the same `--image` semantics.
-- The backend invokes Codex CLI as `<backend.command> exec --json [--config model_reasoning_effort=...] --image ... -- '<prompt>'`.
+- The default backend invokes Codex CLI as `<backend.command> exec --json [--config model_reasoning_effort=...] --image ... -- '<prompt>'`.
 - The `--` separator is required for the native Codex CLI command because variadic `--image` would otherwise consume the prompt.
 - Wrappers such as `ccs codex` are not automatically compatible; if `ccs codex exec --json` reports `unknown option '--json'`, the current built-in backend cannot use it directly.
 

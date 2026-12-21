@@ -33,6 +33,7 @@ Do not ask for preferences that are not needed to produce a safe minimal command
 ## Command rules
 
 - Use the shortest command that satisfies the request.
+- Keep the configured backend unless the user explicitly selects a provider. Use `--backend relay` for an OpenAI-compatible relay and `--backend openai` for a direct Images API call. Never silently switch providers or retry a paid image request after a failure. Check `./imgen --help` for backend support before using these flags.
 - Default one-shot generation, including normal OpenClaw requests, to synchronous `./imgen --json ...` from a discovered config working directory.
 - Use repeated `--image <local-path>` flags for references; URLs are not supported.
 - Use `--count N` and `--concurrency M` for quantity while keeping the prompt about one image.
@@ -46,7 +47,7 @@ Do not ask for preferences that are not needed to produce a safe minimal command
 - Treat `configs/config.yaml` as the local structured configuration file.
 - Do not suggest committing `configs/config.yaml`, `.env`, generated images, logs, or `.data/imgen.db`.
 - Do not suggest `0.0.0.0` service binding unless the user explicitly asks for LAN access and understands the exposure.
-- Do not bypass Codex CLI login, permissions, or `$imagegen` availability checks.
+- For the default Codex backend, do not bypass Codex CLI login, permissions, or `$imagegen` availability checks.
 - Inspect `backend.model` and `backend.reasoning_effort` before describing the active Codex agent configuration. The skill itself does not choose either value.
 - Do not call `backend.model` the image-generation model; it selects the Codex agent that invokes `$imagegen`.
 

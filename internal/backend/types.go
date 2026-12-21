@@ -3,6 +3,8 @@ package backend
 import (
 	"context"
 	"time"
+
+	"github.com/walker1211/codex-imgen/internal/result"
 )
 
 type PhaseRecorder func(phase string, occurredAt time.Time, detail string)
@@ -19,6 +21,7 @@ type GenerateRequest struct {
 }
 
 type GenerateResult struct {
+	Usage     *result.ImageUsage
 	Path      string
 	URI       string
 	RawOutput string

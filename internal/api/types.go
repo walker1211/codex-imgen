@@ -1,5 +1,7 @@
 package api
 
+import "github.com/walker1211/codex-imgen/internal/result"
+
 type CreateJobRequest struct {
 	Prompt      string   `json:"prompt"`
 	Images      []string `json:"images,omitempty"`
@@ -23,20 +25,21 @@ type RealtimeItem struct {
 }
 
 type RealtimeEvent struct {
-	Type            string `json:"type"`
-	SessionID       string `json:"session_id,omitempty"`
-	ClientRequestID string `json:"client_request_id,omitempty"`
-	ItemID          string `json:"item_id,omitempty"`
-	Index           int    `json:"index,omitempty"`
-	Path            string `json:"path,omitempty"`
-	URI             string `json:"uri,omitempty"`
-	MIME            string `json:"mime,omitempty"`
-	Error           string `json:"error,omitempty"`
-	Retryable       bool   `json:"retryable,omitempty"`
-	TotalItems      int    `json:"total_items,omitempty"`
-	MaxConcurrency  int    `json:"max_concurrency,omitempty"`
-	Completed       int    `json:"completed,omitempty"`
-	Failed          int    `json:"failed,omitempty"`
+	Usage           *result.ImageUsage `json:"usage,omitempty"`
+	Type            string             `json:"type"`
+	SessionID       string             `json:"session_id,omitempty"`
+	ClientRequestID string             `json:"client_request_id,omitempty"`
+	ItemID          string             `json:"item_id,omitempty"`
+	Index           int                `json:"index,omitempty"`
+	Path            string             `json:"path,omitempty"`
+	URI             string             `json:"uri,omitempty"`
+	MIME            string             `json:"mime,omitempty"`
+	Error           string             `json:"error,omitempty"`
+	Retryable       bool               `json:"retryable,omitempty"`
+	TotalItems      int                `json:"total_items,omitempty"`
+	MaxConcurrency  int                `json:"max_concurrency,omitempty"`
+	Completed       int                `json:"completed,omitempty"`
+	Failed          int                `json:"failed,omitempty"`
 }
 
 type CreateJobResult struct {
@@ -45,10 +48,11 @@ type CreateJobResult struct {
 }
 
 type JobImage struct {
-	Index  int    `json:"index"`
-	Status string `json:"status"`
-	Path   string `json:"path,omitempty"`
-	URI    string `json:"uri,omitempty"`
+	Usage  *result.ImageUsage `json:"usage,omitempty"`
+	Index  int                `json:"index"`
+	Status string             `json:"status"`
+	Path   string             `json:"path,omitempty"`
+	URI    string             `json:"uri,omitempty"`
 }
 
 type JobStatus struct {

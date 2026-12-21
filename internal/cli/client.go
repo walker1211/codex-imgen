@@ -13,8 +13,13 @@ import (
 )
 
 type Client struct {
+	ServiceAuth   string
 	BaseURL       string
 	ImageInputDir string
+}
+
+func (c Client) apiClient() api.Client {
+	return api.Client{BaseURL: c.BaseURL, ServiceAuth: c.ServiceAuth}
 }
 
 func (c Client) CreateJob(ctx context.Context, prompt string, images []string, count int, concurrency int) (api.CreateJobResult, error) {
@@ -22,7 +27,7 @@ func (c Client) CreateJob(ctx context.Context, prompt string, images []string, c
 	if err != nil {
 		return api.CreateJobResult{}, err
 	}
-	return api.Client{BaseURL: c.BaseURL}.CreateJob(ctx, api.CreateJobRequest{
+	return c.apiClient().CreateJob(ctx, api.CreateJobRequest{
 		Prompt:      prompt,
 		Images:      stagedImages,
 		Count:       count,
@@ -92,13 +97,13 @@ func stagedImageName(source string) string {
 }
 
 func (c Client) GetJob(ctx context.Context, jobID string) (api.JobStatus, error) {
-	return api.Client{BaseURL: c.BaseURL}.GetJob(ctx, jobID)
+	return c.apiClient().GetJob(ctx, jobID)
 }
 
 func (c Client) ListJobs(ctx context.Context, limit int) ([]api.JobSummary, error) {
-	return api.Client{BaseURL: c.BaseURL}.ListJobs(ctx, limit)
+	return c.apiClient().ListJobs(ctx, limit)
 }
 
 func (c Client) CancelJob(ctx context.Context, jobID string) error {
-	return api.Client{BaseURL: c.BaseURL}.CancelJob(ctx, jobID)
+	return c.apiClient().CancelJob(ctx, jobID)
 }

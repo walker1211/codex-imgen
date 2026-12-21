@@ -117,7 +117,7 @@ func (a App) Run(ctx context.Context, args []string) int {
 		}
 		res := result.Result{OK: true, JobID: status.JobID, Status: status.Status, Count: status.Count, Completed: status.Completed, Failed: status.Failed}
 		for _, image := range status.Images {
-			res.Images = append(res.Images, result.ImageResult{Index: image.Index, Status: image.Status, Path: image.Path, URI: image.URI})
+			res.Images = append(res.Images, result.ImageResult{Index: image.Index, Status: image.Status, Path: image.Path, URI: image.URI, Usage: image.Usage})
 		}
 		if cmd.JSON {
 			if err := a.writeStdout(result.RenderJSON(res)); err != nil {
@@ -181,10 +181,19 @@ func (a App) Run(ctx context.Context, args []string) int {
 		})
 		if err != nil {
 			if cmd.JSON {
-				if err := a.writeStdout(result.RenderJSON(result.Result{OK: false, Error: err.Error()})); err != nil {
+				res.OK = false
+				res.Error = err.Error()
+				if err := a.writeStdout(result.RenderJSON(res)); err != nil {
 					return 1
 				}
 				return 1
+			}
+			for _, item := range res.Images {
+				if item.Status == "done" {
+					if writeErr := a.writeStdoutf("%s\n", item.Path); writeErr != nil {
+						return 1
+					}
+				}
 			}
 			return a.failWithStderr(err.Error())
 		}

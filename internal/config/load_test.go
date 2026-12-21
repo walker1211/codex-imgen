@@ -385,3 +385,26 @@ email:
 		t.Fatal("expected email enabled")
 	}
 }
+
+func TestRelayCredentialsCannotMixSources(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const base, key = "IMGEN_RELAY_BASE_URL", "IMGEN_RELAY_API_KEY"
+	if err := os.WriteFile(".env", []byte(base+"=https://example.invalid\n"+key+"=test-file-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{base, key} {
+		t.Setenv(k, "")
+	}
+	for _, tc := range []struct{ provided, absent string }{{base, key}, {key, base}} {
+		t.Setenv(tc.provided, "process")
+		if err := os.Unsetenv(tc.absent); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(DefaultPath()); err != nil {
+			t.Fatal(err)
+		}
+		if os.Getenv(tc.absent) != "" {
+			t.Fatal("combined relay credentials from different sources")
+		}
+	}
+}

@@ -19,6 +19,10 @@ func (f *imageFlags) Set(value string) error {
 var ErrHelp = flag.ErrHelp
 
 type Command struct {
+	Backend      string
+	ImageModel   string
+	Quality      string
+	Size         string
 	Name         string
 	Prompt       string
 	Images       []string
@@ -49,11 +53,19 @@ func ParseCommand(args []string) (Command, error) {
 	}
 }
 
+func generationFlags(fs *flag.FlagSet, cmd *Command) {
+	fs.StringVar(&cmd.Backend, "backend", "", "")
+	fs.StringVar(&cmd.ImageModel, "image-model", "", "")
+	fs.StringVar(&cmd.Quality, "quality", "", "")
+	fs.StringVar(&cmd.Size, "size", "", "")
+}
+
 func parseServe(args []string) (Command, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var cmd Command
 	cmd.Name = "serve"
+	generationFlags(fs, &cmd)
 	if err := fs.Parse(args); err != nil {
 		return Command{}, err
 	}
@@ -82,6 +94,7 @@ func parseRun(args []string) (Command, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	cmd := Command{Name: "run", Count: 1, Concurrency: 2}
+	generationFlags(fs, &cmd)
 	fs.IntVar(&cmd.Count, "count", 1, "")
 	fs.IntVar(&cmd.Concurrency, "concurrency", 2, "")
 	fs.BoolVar(&cmd.JSON, "json", false, "")
@@ -131,12 +144,18 @@ func parseDoctor(args []string) (Command, error) {
 func UsageText() string {
 	return strings.TrimSpace(`Usage: imgen [flags] "prompt"
        imgen submit [flags] "prompt"
-       imgen serve
+       imgen serve [backend flags]
        imgen status <job-id>
        imgen get <job-id>
        imgen list
        imgen cancel <job-id>
        imgen doctor openclaw
+
+Backend flags (run and serve):
+  --backend name       built_in_codex (default), openai, relay
+  --image-model name   Images API model, separate from the Codex agent model
+  --quality value      API image quality, subject to provider support
+  --size WxH           API image dimensions or auto
 
 Flags:
   --count int          target image count

@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/netip"
 	"strconv"
 )
 
 type Client struct {
-	BaseURL string
-	HTTP    *http.Client
+	ServiceAuth string
+	BaseURL     string
+	HTTP        *http.Client
 }
 
 func (c Client) httpClient() *http.Client {
@@ -70,11 +72,23 @@ func (c Client) doJSON(ctx context.Context, method string, path string, request 
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpClient().Do(httpReq)
+	client := *c.httpClient()
+	if c.ServiceAuth != "" {
+		target, err := netip.ParseAddrPort(httpReq.URL.Host)
+		if err != nil || !target.Addr().IsLoopback() || target.Addr().Zone() != "" || httpReq.URL.User != nil || httpReq.URL.Scheme != "http" {
+			return errors.New("refusing service credentials outside loopback")
+		}
+		httpReq.Header.Set("Authorization", "Bearer "+c.ServiceAuth)
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return errors.New("local service authentication failed")
+	}
 	var envelope Envelope
 	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
 		return err

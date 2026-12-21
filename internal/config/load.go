@@ -15,7 +15,22 @@ func DefaultPath() string {
 }
 
 func Load(path string) (Config, error) {
-	_ = godotenv.Load()
+	// An environment override must supply both relay settings. Never send
+	// a process key to an endpoint picked up from the working directory.
+	values, _ := godotenv.Read()
+	_, hasBase := os.LookupEnv("IMGEN_RELAY_BASE_URL")
+	_, hasKey := os.LookupEnv("IMGEN_RELAY_API_KEY")
+	if hasBase || hasKey {
+		delete(values, "IMGEN_RELAY_BASE_URL")
+		delete(values, "IMGEN_RELAY_API_KEY")
+	}
+	for name, value := range values {
+		if _, set := os.LookupEnv(name); !set {
+			if err := os.Setenv(name, value); err != nil {
+				return Config{}, err
+			}
+		}
+	}
 	cfg := Default()
 	data, err := os.ReadFile(path)
 	if err != nil {

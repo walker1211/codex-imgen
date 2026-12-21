@@ -1,11 +1,31 @@
 package result
 
+// ImageUsage mirrors token counters only. Never echo arbitrary upstream metadata.
+type ImageUsage struct {
+	InputTokens   int64         `json:"input_tokens"`
+	OutputTokens  int64         `json:"output_tokens"`
+	TotalTokens   int64         `json:"total_tokens"`
+	InputDetails  *TokenDetails `json:"input_tokens_details,omitempty"`
+	OutputDetails *TokenDetails `json:"output_tokens_details,omitempty"`
+}
+type TokenDetails struct {
+	TextTokens    int64         `json:"text_tokens"`
+	ImageTokens   int64         `json:"image_tokens"`
+	CachedTokens  int64         `json:"cached_tokens,omitempty"`
+	CachedDetails *CachedTokens `json:"cached_tokens_details,omitempty"`
+}
+type CachedTokens struct {
+	TextTokens  int64 `json:"text_tokens"`
+	ImageTokens int64 `json:"image_tokens"`
+}
+
 type ImageResult struct {
-	Index  int    `json:"index"`
-	Status string `json:"status,omitempty"`
-	Path   string `json:"path,omitempty"`
-	URI    string `json:"uri,omitempty"`
-	Error  string `json:"error,omitempty"`
+	Usage  *ImageUsage `json:"usage,omitempty"`
+	Index  int         `json:"index"`
+	Status string      `json:"status,omitempty"`
+	Path   string      `json:"path,omitempty"`
+	URI    string      `json:"uri,omitempty"`
+	Error  string      `json:"error,omitempty"`
 }
 
 type Result struct {

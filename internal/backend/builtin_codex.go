@@ -65,7 +65,7 @@ func (b BuiltinCodex) Generate(ctx context.Context, req GenerateRequest) (Genera
 	result, err := runner.Run(ctx, codex.Request{
 		Command:   b.command(),
 		Args:      args,
-		Env:       os.Environ(),
+		Env:       codexEnvironment(),
 		Timeout:   b.timeout(),
 		CodexHome: b.codexHome(),
 		RecordPhase: func(phase string, occurredAt time.Time, detail string) {
@@ -108,6 +108,20 @@ func (b BuiltinCodex) Generate(ctx context.Context, req GenerateRequest) (Genera
 		uri = (&url.URL{Scheme: "file", Path: path}).String()
 	}
 	return GenerateResult{Path: path, URI: uri, RawOutput: result.Stdout + result.Stderr}, nil
+}
+
+func codexEnvironment() []string {
+	env := os.Environ()
+	out := env[:0]
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(name) {
+		case "IMGEN_OPENAI_API_KEY", "IMGEN_RELAY_API_KEY", "IMGEN_RELAY_BASE_URL", "IMGEN_SERVICE_TOKEN":
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func copyImageToDeliveryDir(sourcePath string, deliveryDir string) (string, error) {
@@ -175,6 +189,11 @@ func pruneDeliveryDir(deliveryDir string, maxFiles int) error {
 	}
 	files := make([]deliveryFile, 0, len(entries))
 	for _, entry := range entries {
+		// A shared delivery directory can contain paid results or in-flight API writes.
+		if (strings.HasPrefix(entry.Name(), ".imgen-") && strings.HasSuffix(entry.Name(), ".part")) ||
+			(strings.HasPrefix(entry.Name(), "imgen-") && strings.HasSuffix(entry.Name(), ".png")) {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
