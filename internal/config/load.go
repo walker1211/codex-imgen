@@ -70,5 +70,7 @@ func expandHome(path string) string {
 	if err != nil {
 		return path
 	}
-	return filepath.Join(home, strings.TrimPrefix(path, "~/"))
+	// Preserve a symlink followed by ".." for filesystem resolution.
+	// Cleaning it here can redirect delivery and pruning to another directory.
+	return home + filepath.FromSlash(path[1:])
 }
