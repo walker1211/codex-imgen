@@ -26,6 +26,8 @@ type Request struct {
 	Timeout     time.Duration
 	CodexHome   string
 	RecordPhase PhaseRecorder
+	// StartProcess serializes starting a child with a managed job cancellation.
+	StartProcess func(context.Context, func() error) error
 	// CheckImage runs in the detector after a file appears. Return true to stop watching.
 	CheckImage func(threadID string) bool
 }
@@ -37,6 +39,10 @@ type RunResult struct {
 }
 
 type Runner struct{}
+
+// ErrStartFailed guarantees no child was started. Other errors give no
+// assurance that a generation request was not already sent.
+var ErrStartFailed = errors.New("codex process start failed")
 
 func (Runner) Run(ctx context.Context, req Request) (RunResult, error) {
 	if req.Timeout > 0 {
@@ -65,18 +71,38 @@ func (Runner) Run(ctx context.Context, req Request) (RunResult, error) {
 	cmd.Env = envWithCodexHome(req.Env, req.CodexHome)
 	configureCommandProcess(cmd)
 
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return RunResult{}, err
+	var stdoutPipe, stderrPipe io.ReadCloser
+	start := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		stdoutPipe, err = cmd.StdoutPipe()
+		if err != nil {
+			return ErrStartFailed
+		}
+		stderrPipe, err = cmd.StderrPipe()
+		if err != nil {
+			_ = stdoutPipe.Close()
+			if w, ok := cmd.Stdout.(io.Closer); ok {
+				_ = w.Close()
+			}
+			return ErrStartFailed
+		}
+		if err := cmd.Start(); err != nil {
+			return ErrStartFailed
+		}
+		return nil
 	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return RunResult{}, err
+	var startErr error
+	if req.StartProcess != nil {
+		startErr = req.StartProcess(ctx, start)
+	} else {
+		startErr = start()
 	}
-
-	if err := cmd.Start(); err != nil {
-		record("process.start_failed", "error_len="+strconv.Itoa(len(err.Error())))
-		return RunResult{}, err
+	if startErr != nil {
+		record("process.start_failed", "")
+		return RunResult{}, startErr
 	}
 	record("process.started", "")
 

@@ -12,6 +12,17 @@ import (
 	"time"
 )
 
+func TestRunnerOnlyMarksFailuresBeforeStart(t *testing.T) {
+	_, err := (Runner{}).Run(t.Context(), Request{Command: filepath.Join(t.TempDir(), "missing-private-command")})
+	if !errors.Is(err, ErrStartFailed) || strings.Contains(err.Error(), "private") {
+		t.Fatal("missing command must return a sanitized startup failure")
+	}
+	result, err := (Runner{}).Run(t.Context(), Request{Command: "sh", Args: []string{"-c", "exit 9"}})
+	if err == nil || errors.Is(err, ErrStartFailed) || result.ExitCode != 9 {
+		t.Fatal("process exit treated as startup failure")
+	}
+}
+
 func TestRunnerRunReturnsDeadlineExceededOnTimeout(t *testing.T) {
 	_, err := (Runner{}).Run(context.Background(), Request{
 		Command: "sh",
