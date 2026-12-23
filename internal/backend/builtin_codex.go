@@ -2,16 +2,15 @@ package backend
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/walker1211/codex-imgen/internal/codex"
@@ -35,6 +34,14 @@ type BuiltinCodex struct {
 	Runner                 CommandRunner
 }
 
+func (b BuiltinCodex) protectInputs(ctx context.Context, images []string) error {
+	batch, _ := ctx.Value(deliveryBatchKey{}).(*deliveryBatch)
+	if batch == nil {
+		return errors.New("missing delivery batch")
+	}
+	return batch.protectReferences(ctx, b.CWD, images)
+}
+
 func (b BuiltinCodex) Generate(ctx context.Context, req GenerateRequest) (GenerateResult, error) {
 	args := []string{"exec", "--json"}
 	if b.ReasoningEffort != "" {
@@ -54,106 +61,129 @@ func (b BuiltinCodex) Generate(ctx context.Context, req GenerateRequest) (Genera
 	if cwd != "" {
 		args = append(args, "--cd", cwd)
 	}
+	batch, _ := ctx.Value(deliveryBatchKey{}).(*deliveryBatch)
+	if batch == nil {
+		batch = newDeliveryBatch()
+		defer batch.finish()
+	}
+	inputs := req.Images
+	if len(batch.frameInputs) != 0 {
+		inputs = append(append([]string(nil), batch.frameInputs...), req.Images...)
+	}
+	if err := batch.protectReferences(ctx, cwd, inputs); err != nil {
+		return GenerateResult{}, fmt.Errorf("%w: codex reference protection failed", ErrNoRetry)
+	}
 	for _, image := range req.Images {
-		args = append(args, "--image", image)
+		path, err := batch.reference(batch.localInput(cwd, image)).codexInput(ctx)
+		if err != nil {
+			return GenerateResult{}, fmt.Errorf("%w: codex reference unavailable", ErrNoRetry)
+		}
+		args = append(args, "--image", path)
 	}
 	args = append(args, "--", req.Prompt)
-
 	runner := b.Runner
 	if runner == nil {
 		runner = codex.Runner{}
 	}
 	window := beginRecovery(b.codexHome())
+	if window.handle == nil {
+		return GenerateResult{}, fmt.Errorf("%w: codex output directory unavailable", ErrNoRetry)
+	}
+	defer window.handle.Close()
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
+	var early atomic.Pointer[verifiedImage]
 	result, err := runner.Run(runCtx, codex.Request{
 		CheckImage: func(threadID string) bool {
 			// Give Codex time to finish its normal response and usage reporting.
-			if _, ok := window.completedPNG(threadID, 3*time.Second); !ok {
+			detected, ok := window.completedPNG(threadID, 3*time.Second)
+			if !ok {
 				return false
 			}
+			detected.data = nil // Re-read the final bytes after the child exits.
+			early.CompareAndSwap(nil, &detected)
 			stop()
 			return true
 		},
-		Command:     b.command(),
-		Args:        args,
-		Env:         codexEnvironment(),
-		Timeout:     b.timeout(),
-		CodexHome:   b.codexHome(),
-		RecordPhase: codex.PhaseRecorder(req.RecordPhase),
+		StartProcess: req.StartProcess,
+		Command:      b.command(),
+		Args:         args,
+		Env:          codexEnvironment(),
+		Timeout:      b.timeout(),
+		CodexHome:    b.codexHome(),
+		RecordPhase:  codex.PhaseRecorder(req.RecordPhase),
 	})
 	if ctx.Err() == context.Canceled {
 		return GenerateResult{}, ctx.Err()
 	}
-	var parsed parser.ImageResult
-	var recovered recoveredPNG
+	thread, _ := parser.OutputThread(result.Stdout)
+	var image verifiedImage
+	var ok bool
 	if runCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		// Recheck after the process has stopped, including files completed just before timeout.
-		var ok bool
-		recovered, ok = window.completedPNG(parser.ThreadID(result.Stdout), 0)
+		image, ok = window.completedPNG(thread, 0)
+		if detected := early.Load(); ok && detected != nil && (!os.SameFile(detected.thread, image.thread) || !os.SameFile(detected.info, image.info)) {
+			return GenerateResult{}, fmt.Errorf("%w: image changed before delivery", ErrNoRetry)
+		}
 		if !ok {
 			if errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
 				return GenerateResult{}, fmt.Errorf("codex exec: %w; check generated images before retrying", context.DeadlineExceeded)
 			}
 			return GenerateResult{}, fmt.Errorf("%w: image changed before delivery", ErrNoRetry)
 		}
-		parsed = recovered.ImageResult
 		if req.RecordPhase != nil {
 			req.RecordPhase("image.recovered", time.Now(), "")
 		}
-		if b.DeliveryDir == "" && !recovered.unchanged() {
-			return GenerateResult{}, fmt.Errorf("%w: source image changed", ErrNoRetry)
-		}
 	} else if err != nil {
-		if _, ok := window.completedPNG(parser.ThreadID(result.Stdout), 0); ok {
-			return GenerateResult{}, fmt.Errorf("%w: codex failed after saving an image", ErrNoRetry)
+		// Missing output is not evidence that Codex never submitted a request.
+		// Only return the safe sentinel, never a runner's raw error or output.
+		if errors.Is(err, codex.ErrStartFailed) {
+			return GenerateResult{}, codex.ErrStartFailed
 		}
-		return GenerateResult{}, fmt.Errorf("codex exec failed: %s", formatCommandError(err, result))
+		return GenerateResult{}, fmt.Errorf("%w: codex execution failed", ErrNoRetry)
 	} else {
 		if req.RecordPhase != nil {
 			req.RecordPhase("parser.started", time.Now(), "")
 		}
-		parsed, err = parser.ExtractImageResult(result.Stdout, b.codexHome())
-		if err != nil {
+		candidate, parseErr := parser.ExtractImageResult(result.Stdout, b.codexHome())
+		if parseErr == nil {
+			image, ok = window.completedImage(filepath.Base(filepath.Dir(candidate.Path)), 0, false)
+		}
+		if !ok || image.Path != candidate.Path {
 			if req.RecordPhase != nil {
-				req.RecordPhase("parser.failed", time.Now(), "error_len="+strconv.Itoa(len(err.Error())))
+				req.RecordPhase("parser.failed", time.Now(), "")
 			}
-			return GenerateResult{}, err
+			return GenerateResult{}, fmt.Errorf("%w: codex output requires one valid new image", ErrNoRetry)
 		}
 		if req.RecordPhase != nil {
-			req.RecordPhase("parser.completed", time.Now(), "path_len="+strconv.Itoa(len(parsed.Path)))
+			req.RecordPhase("parser.completed", time.Now(), "path_len="+strconv.Itoa(len(image.Path)))
 		}
 	}
 	if ctx.Err() == context.Canceled {
 		return GenerateResult{}, ctx.Err()
 	}
-	path := parsed.Path
-	uri := parsed.URI
-	if b.DeliveryDir != "" {
-		if recovered.data != nil {
-			path, err = writeDeliveryImage(parsed.Path, b.DeliveryDir, recovered.data)
-		} else {
-			path, err = copyImageToDeliveryDir(parsed.Path, b.DeliveryDir)
+	mime := http.DetectContentType(image.data)
+	if b.DeliveryDir == "" {
+		if !image.matchesSource() {
+			return GenerateResult{}, fmt.Errorf("%w: source image changed", ErrNoRetry)
 		}
-		if err != nil {
-			return GenerateResult{}, fmt.Errorf("%w: %w", ErrNoRetry, err)
-		}
-		if err := pruneDeliveryDir(b.DeliveryDir, b.DeliveryMaxFiles); err != nil {
-			return GenerateResult{}, fmt.Errorf("%w: %w", ErrNoRetry, err)
-		}
-		if b.CleanupSourceThreadDir {
-			if recovered.data != nil {
-				err = recovered.cleanup()
-			} else {
-				err = cleanupSourceThreadDir(parsed.Path, b.codexHome())
-			}
-			if err != nil {
-				return GenerateResult{}, fmt.Errorf("%w: %w", ErrNoRetry, err)
-			}
-		}
-		uri = (&url.URL{Scheme: "file", Path: path}).String()
+		return GenerateResult{Path: image.Path, URI: image.URI, MIME: mime}, nil
 	}
-	return GenerateResult{Path: path, URI: uri, RawOutput: result.Stdout + result.Stderr}, nil
+	path, err := batch.writeDeliveryImage(b.DeliveryDir, b.DeliveryMaxFiles, image)
+	if err != nil {
+		return GenerateResult{}, fmt.Errorf("%w: codex image delivery failed", ErrNoRetry)
+	}
+	copyInfo := verifiedCopy(path, image.data)
+	if copyInfo == nil {
+		return GenerateResult{}, fmt.Errorf("%w: codex image delivery failed", ErrNoRetry)
+	}
+	// A bare Saved-to URI never authorizes source removal.
+	if b.CleanupSourceThreadDir && thread != "" {
+		if err := image.cleanup(path, copyInfo); err != nil {
+			return GenerateResult{}, fmt.Errorf("%w: codex source cleanup failed", ErrNoRetry)
+		}
+	}
+	return GenerateResult{Path: path, URI: (&url.URL{Scheme: "file", Path: path}).String(), MIME: mime}, nil
 }
 
 func codexEnvironment() []string {
@@ -168,110 +198,6 @@ func codexEnvironment() []string {
 		out = append(out, entry)
 	}
 	return out
-}
-
-func copyImageToDeliveryDir(sourcePath string, deliveryDir string) (string, error) {
-	content, err := os.ReadFile(sourcePath)
-	if err != nil {
-		return "", err
-	}
-	return writeDeliveryImage(sourcePath, deliveryDir, content)
-}
-
-func writeDeliveryImage(sourcePath, deliveryDir string, content []byte) (string, error) {
-	if err := os.MkdirAll(deliveryDir, 0755); err != nil {
-		return "", err
-	}
-	targetPath := filepath.Join(deliveryDir, deliveryFileName(sourcePath))
-	if err := os.WriteFile(targetPath, content, 0o644); err != nil {
-		return "", err
-	}
-	return targetPath, nil
-}
-
-func deliveryFileName(sourcePath string) string {
-	cleanPath := filepath.Clean(sourcePath)
-	base := filepath.Base(cleanPath)
-	parent := filepath.Base(filepath.Dir(cleanPath))
-	sum := sha256.Sum256([]byte(cleanPath))
-	hash := hex.EncodeToString(sum[:4])
-	if parent == "" || parent == "." || parent == string(filepath.Separator) {
-		return hash + "-" + base
-	}
-	return parent + "-" + hash + "-" + base
-}
-
-func cleanupSourceThreadDir(sourcePath string, codexHome string) error {
-	generatedImagesDir, err := filepath.Abs(filepath.Join(codexHome, "generated_images"))
-	if err != nil {
-		return err
-	}
-	source, err := filepath.Abs(sourcePath)
-	if err != nil {
-		return err
-	}
-	threadDir := filepath.Clean(filepath.Dir(source))
-	if threadDir == generatedImagesDir || filepath.Dir(threadDir) != generatedImagesDir {
-		return nil
-	}
-	rel, err := filepath.Rel(generatedImagesDir, threadDir)
-	if err != nil || rel == "." || rel == ".." || strings.Contains(rel, string(filepath.Separator)) {
-		return nil
-	}
-	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil
-	}
-	return os.RemoveAll(threadDir)
-}
-
-func pruneDeliveryDir(deliveryDir string, maxFiles int) error {
-	if maxFiles <= 0 {
-		return nil
-	}
-	entries, err := os.ReadDir(deliveryDir)
-	if err != nil {
-		return err
-	}
-	type deliveryFile struct {
-		path    string
-		name    string
-		modTime time.Time
-	}
-	files := make([]deliveryFile, 0, len(entries))
-	for _, entry := range entries {
-		// A shared delivery directory can contain paid results or in-flight API writes.
-		if (strings.HasPrefix(entry.Name(), ".imgen-") && strings.HasSuffix(entry.Name(), ".part")) ||
-			(strings.HasPrefix(entry.Name(), "imgen-") && strings.HasSuffix(entry.Name(), ".png")) {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		files = append(files, deliveryFile{
-			path:    filepath.Join(deliveryDir, entry.Name()),
-			name:    entry.Name(),
-			modTime: info.ModTime(),
-		})
-	}
-	if len(files) <= maxFiles {
-		return nil
-	}
-	sort.Slice(files, func(i, j int) bool {
-		if files[i].modTime.Equal(files[j].modTime) {
-			return files[i].name > files[j].name
-		}
-		return files[i].modTime.After(files[j].modTime)
-	})
-	for _, file := range files[maxFiles:] {
-		if err := os.Remove(file.path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	return nil
 }
 
 func (b BuiltinCodex) command() string {
@@ -294,37 +220,4 @@ func (b BuiltinCodex) timeout() time.Duration {
 		return b.Timeout
 	}
 	return 90 * time.Second
-}
-
-func formatCommandError(err error, result codex.RunResult) string {
-	parts := []string{"execution failed"}
-	if err == context.DeadlineExceeded {
-		parts = append(parts, "deadline exceeded")
-	} else if err != nil {
-		parts = append(parts, err.Error())
-	}
-	if result.ExitCode != 0 {
-		parts = append(parts, fmt.Sprintf("exit_code=%d", result.ExitCode))
-	}
-	stderr := summarizeOutput(result.Stderr)
-	if stderr != "" {
-		parts = append(parts, fmt.Sprintf("stderr: %s", stderr))
-	}
-	stdout := summarizeOutput(result.Stdout)
-	if stdout != "" {
-		parts = append(parts, fmt.Sprintf("stdout: %s", stdout))
-	}
-	return strings.Join(parts, "; ")
-}
-
-func summarizeOutput(output string) string {
-	output = strings.TrimSpace(output)
-	if output == "" {
-		return ""
-	}
-	output = strings.ReplaceAll(output, "\n", " | ")
-	if len(output) <= 200 {
-		return output
-	}
-	return output[:200] + "..."
 }

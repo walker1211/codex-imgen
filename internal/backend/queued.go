@@ -19,6 +19,10 @@ func NewQueuedGenerator(generator Generator, maxConcurrency int) Generator {
 	}
 }
 
+func (g queuedGenerator) protectInputs(ctx context.Context, images []string) error {
+	return ProtectBatchInputs(ctx, g.generator, images)
+}
+
 func (g queuedGenerator) Generate(ctx context.Context, req GenerateRequest) (GenerateResult, error) {
 	select {
 	case g.sem <- struct{}{}:
@@ -26,5 +30,14 @@ func (g queuedGenerator) Generate(ctx context.Context, req GenerateRequest) (Gen
 		return GenerateResult{}, ctx.Err()
 	}
 	defer func() { <-g.sem }()
+	// The job may be committing a cancellation while waiting for the slot.
+	if req.CheckStart != nil {
+		if err := req.CheckStart(ctx); err != nil {
+			return GenerateResult{}, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return GenerateResult{}, err
+	}
 	return g.generator.Generate(ctx, req)
 }

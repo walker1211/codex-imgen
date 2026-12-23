@@ -55,8 +55,64 @@ exec sleep 15
 }
 
 func TestCodexDeadlineRecoveryOnlyUsesCurrentCompletePNG(t *testing.T) {
+	testCodexCompletion(t, context.DeadlineExceeded)
+}
+
+func TestCodexNormalExitOnlyUsesCurrentCompletePNG(t *testing.T) {
+	testCodexCompletion(t, nil)
+}
+
+func TestCodexRejectsPreexistingUnicodeThreadAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name, thread, alias string
+		err                 error
+	}{
+		{"normal", "é", "e\u0301", nil},
+		{"deadline", "é", "e\u0301", context.DeadlineExceeded},
+		{"case fold", "Straße", "strasse", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, delivery := t.TempDir(), t.TempDir()
+			root := filepath.Join(home, "generated_images")
+			source := filepath.Join(root, tc.thread, "ig.png")
+			raw := samplePNG(t)
+			if err := os.MkdirAll(filepath.Dir(source), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(source, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(root)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("read thread directory: %v", err)
+			}
+			// Some filesystems normalize the name on creation. Report the
+			// other spelling of the same thread during the timestamp grace period.
+			alias := tc.alias
+			if entries[0].Name() == alias {
+				alias = tc.thread
+			}
+			b := BuiltinCodex{CodexHome: home, DeliveryDir: delivery, CleanupSourceThreadDir: true}
+			b.Runner = runFunc(func(context.Context, codex.Request) (codex.RunResult, error) {
+				return codex.RunResult{Stdout: `{"type":"thread.started","thread_id":"` + alias + `"}`}, tc.err
+			})
+			got, err := b.Generate(t.Context(), GenerateRequest{})
+			if err == nil || Retryable(err) || got.Path != "" {
+				t.Errorf("accepted or retried a preexisting thread: %v", err)
+			}
+			if !matchesFile(source, raw) {
+				t.Error("preexisting image removed or changed")
+			}
+			if files, err := os.ReadDir(delivery); err != nil || len(files) != 0 {
+				t.Errorf("unexpected delivery: %d files, %v", len(files), err)
+			}
+		})
+	}
+}
+
+func testCodexCompletion(t *testing.T, runErr error) {
 	raw := samplePNG(t)
-	for _, kind := range []string{"valid", "coarse timestamp", "preexisting", "empty", "truncated", "stale", "symlink", "other thread", "multiple", "cancel", "command failure", "delivery failure"} {
+	for _, kind := range []string{"valid", "coarse timestamp", "preexisting", "case alias", "empty", "truncated", "stale", "symlink", "other thread", "multiple", "extra file", "conflicting thread", "cancel", "command failure", "delivery failure"} {
 		t.Run(kind, func(t *testing.T) {
 			home := t.TempDir()
 			dir := filepath.Join(home, "generated_images", "current")
@@ -73,7 +129,7 @@ func TestCodexDeadlineRecoveryOnlyUsesCurrentCompletePNG(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if kind == "preexisting" {
+			if kind == "preexisting" || kind == "case alias" {
 				makeDir()
 				write(file, raw)
 			}
@@ -95,7 +151,18 @@ func TestCodexDeadlineRecoveryOnlyUsesCurrentCompletePNG(t *testing.T) {
 				case "command failure":
 					write(file, raw)
 					return codex.RunResult{Stdout: `{"type":"thread.started","thread_id":"current"}`}, errors.New("exit status 1")
-				case "empty", "preexisting":
+				case "case alias":
+					return codex.RunResult{Stdout: `{"type":"thread.started","thread_id":"CURRENT"}`}, runErr
+				case "preexisting":
+				case "empty":
+					write(file, nil)
+				case "extra file":
+					write(file, raw)
+					write(filepath.Join(dir, "notes.txt"), []byte("preserve"))
+				case "conflicting thread":
+					write(file, raw)
+					return codex.RunResult{Stdout: `{"type":"thread.started","thread_id":"current"}
+{"type":"thread.started","thread_id":"another"}`}, runErr
 				case "truncated":
 					write(file, raw[:len(raw)-8])
 				case "symlink":
@@ -115,8 +182,16 @@ func TestCodexDeadlineRecoveryOnlyUsesCurrentCompletePNG(t *testing.T) {
 				default:
 					write(file, raw)
 				}
-				return codex.RunResult{Stdout: "{\"type\":\"thread.started\",\"thread_id\":\"current\"}\nSaved to: file:///unrelated.png\n"}, context.DeadlineExceeded
+				out := `{"type":"thread.started","thread_id":"current"}`
+				if runErr != nil {
+					out += "\nSaved to: file:///unrelated.png\n"
+				}
+				return codex.RunResult{Stdout: out}, runErr
 			})
+			if kind != "valid" && kind != "coarse timestamp" {
+				b.DeliveryDir = t.TempDir()
+				b.CleanupSourceThreadDir = true
+			}
 			if kind == "delivery failure" {
 				b.DeliveryDir = filepath.Join(home, "not-a-dir")
 				write(b.DeliveryDir, raw)
@@ -130,6 +205,14 @@ func TestCodexDeadlineRecoveryOnlyUsesCurrentCompletePNG(t *testing.T) {
 			}
 			if err == nil || Retryable(err) || got.Path != "" {
 				t.Fatalf("unsafe recovery or retry: %v", err)
+			}
+			if kind != "other thread" {
+				if _, err := os.Lstat(file); err != nil {
+					t.Fatal("unverified source removed")
+				}
+			}
+			if kind == "multiple" && !matchesFile(filepath.Join(dir, "next.png"), raw) {
+				t.Fatal("additional source removed")
 			}
 			if kind == "cancel" && !errors.Is(err, context.Canceled) {
 				t.Fatal("ignored cancellation")

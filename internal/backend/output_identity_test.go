@@ -1,0 +1,331 @@
+package backend
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/walker1211/codex-imgen/internal/codex"
+)
+
+func TestCodexRejectsReplacedGenerationRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows may disallow moving an open root")
+	}
+	for _, mode := range []string{"normal", "timeout", "early", "first-run"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			root := filepath.Join(home, "generated_images")
+			other := filepath.Join(home, "other")
+			name := filepath.Join("current", "ig.png")
+			raw := samplePNG(t)
+			if mode != "first-run" {
+				if err := os.Mkdir(root, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.MkdirAll(filepath.Join(other, "current"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(other, name), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			gen := BuiltinCodex{CodexHome: home, DeliveryDir: t.TempDir(), CleanupSourceThreadDir: true}
+			gen.Runner = runFunc(func(_ context.Context, req codex.Request) (codex.RunResult, error) {
+				if err := os.Rename(root, root+".old"); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if err := os.Rename(other, root); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if mode == "timeout" {
+					err = context.DeadlineExceeded
+				}
+				if mode == "early" {
+					// The early detector requires a quiet period. Never accept a swapped
+					// root, even when its file looks fresh and has settled.
+					time.Sleep(3100 * time.Millisecond)
+					if req.CheckImage("current") {
+						t.Error("early detector accepted another directory")
+					}
+				}
+				return codex.RunResult{Stdout: `{"type":"thread.started","thread_id":"current"}`}, err
+			})
+			got, err := gen.Generate(t.Context(), GenerateRequest{Prompt: "test"})
+			if err == nil || Retryable(err) || got.Path != "" || !matchesFile(filepath.Join(root, name), raw) {
+				t.Fatal("prior image adopted or removed")
+			}
+			if entries, err := os.ReadDir(gen.DeliveryDir); err != nil || len(entries) != 0 {
+				t.Fatal("prior image delivered")
+			}
+		})
+	}
+}
+
+func TestCodexCleanupVerifiesThreadIdentity(t *testing.T) {
+	home := t.TempDir()
+	thread := filepath.Join(home, "generated_images", "current")
+	origin := filepath.Join(thread, "ig_test.png")
+	raw := samplePNG(t)
+	gen := BuiltinCodex{CodexHome: home, DeliveryDir: t.TempDir(), CleanupSourceThreadDir: true, Runner: fakeImageRunner(t, "current", raw)}
+	got, err := gen.Generate(t.Context(), GenerateRequest{RecordPhase: func(phase string, _ time.Time, _ string) {
+		if phase != "parser.completed" {
+			return
+		}
+		if err := os.Rename(thread, thread+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(thread, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(thread+".old", "ig_test.png"), origin); err != nil {
+			t.Skip("hard links unavailable")
+		}
+	}})
+	if err != nil || !matchesFile(got.Path, raw) || !matchesFile(origin, raw) {
+		t.Fatal("removed a file in a different thread directory")
+	}
+}
+
+func TestOutputPublicationNeverReplacesExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	batch := newDeliveryBatch()
+	defer batch.finish()
+	target, err := batch.protect(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := target.reserveOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.release()
+	notes := []byte("keep")
+	name := "previous.png"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, notes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.publish(name, samplePNG(t)); err == nil || !matchesFile(path, notes) {
+		t.Fatal("published over an existing file")
+	}
+	if _, err := out.copyExclusive(name); err == nil || !matchesFile(path, notes) {
+		t.Fatal("fallback replaced an existing file")
+	}
+	if _, err := out.copyExclusive("fresh.png"); err != nil || !matchesFile(filepath.Join(dir, "fresh.png"), out.data) {
+		t.Fatal("exclusive copy did not preserve data")
+	}
+}
+
+func TestOutputDirectorySwapKeepsVerifiedCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("moving open directory")
+	}
+	base := t.TempDir()
+	dir, prior := filepath.Join(base, "out"), filepath.Join(base, "prior")
+	batch := newDeliveryBatch()
+	defer batch.finish()
+	target, err := batch.protect(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := target.reserveOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, prior); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	notes := []byte("do not touch")
+	replacement := filepath.Join(dir, out.initial.Name())
+	if err := os.WriteFile(replacement, notes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw := samplePNG(t)
+	path, err := out.publish("image.png", raw)
+	out.release()
+	if err == nil || path != "" || !matchesFile(replacement, notes) {
+		t.Fatal("used another output directory")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal("published in another directory")
+	}
+	if !matchesFile(filepath.Join(prior, out.initial.Name()), raw) {
+		t.Fatal("verified response not preserved for recovery")
+	}
+}
+
+func TestCodexLateCleanupUsesPinnedDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("moving an open directory")
+	}
+	for _, mode := range []string{"root", "thread", "empty-thread"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			window := beginRecovery(home)
+			if window.handle == nil {
+				t.Fatal("recovery root unavailable")
+			}
+			defer window.handle.Close()
+			raw := samplePNG(t)
+			path := writeSourceImage(t, home, "current", "ig.png", string(raw))
+			image, ok := window.completedPNG("current", 0)
+			if !ok {
+				t.Fatal("fixture not verified")
+			}
+			root, err := os.OpenRoot(window.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			thread, err := root.OpenRoot("current")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer thread.Close()
+			if !image.matchesSource() {
+				t.Fatal("fixture changed before cleanup")
+			}
+			// Replace the directory *after* the last source check. A hard link has
+			// the same file identity and digest, but is not this thread's entry.
+			moved := filepath.Dir(path)
+			if mode == "root" {
+				moved = window.root
+			}
+			if err := os.Rename(moved, moved+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			replacement, err := os.Stat(filepath.Dir(path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := filepath.Join(moved+".old", "ig.png")
+			if mode == "root" {
+				original = filepath.Join(moved+".old", "current", "ig.png")
+			}
+			if mode != "empty-thread" {
+				if err := os.Link(original, path); err != nil {
+					t.Skip("hard links unavailable")
+				}
+			}
+			if err := image.removeVerifiedSource(root, thread, imageDigest(raw), nil); err != nil {
+				t.Fatal(err)
+			}
+			if !sameDirectory(filepath.Dir(path), replacement) {
+				t.Fatal("removed a replacement directory")
+			}
+			if mode != "empty-thread" && !matchesFile(path, raw) {
+				t.Fatal("removed a replacement link")
+			}
+			if _, err := os.Stat(original); !os.IsNotExist(err) {
+				t.Fatal("did not clean the verified entry")
+			}
+		})
+	}
+}
+
+func TestReleaseKeepsOnlyCopyIfPublicationWasReplaced(t *testing.T) {
+	for _, mode := range []string{"missing", "replaced", "identical"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			b := newDeliveryBatch()
+			defer b.finish()
+			target, err := b.protect(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := target.reserveOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := samplePNG(t)
+			path, err := out.publish("result.png", data)
+			if err != nil {
+				out.release()
+				t.Fatal(err)
+			}
+			if err := os.Remove(path); err != nil {
+				out.release()
+				t.Fatal(err)
+			}
+			other := []byte("keep")
+			if mode == "identical" {
+				other = data
+			}
+			if mode != "missing" {
+				if err := os.WriteFile(path, other, 0600); err != nil {
+					out.release()
+					t.Fatal(err)
+				}
+			}
+			out.release()
+			if !matchesFile(filepath.Join(dir, out.initial.Name()), data) {
+				t.Fatal("lost the verified reservation after the public entry changed")
+			}
+			if mode != "missing" && !matchesFile(path, other) {
+				t.Fatal("changed replacement")
+			}
+		})
+	}
+}
+
+func TestCodexKeepsSourceWhenVerifiedDeliveryChanges(t *testing.T) {
+	for _, mode := range []string{"missing", "identical", "edited"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			window := beginRecovery(home)
+			if window.handle == nil {
+				t.Fatal("recovery unavailable")
+			}
+			defer window.handle.Close()
+			raw := samplePNG(t)
+			source := writeSourceImage(t, home, "current", "ig.png", string(raw))
+			img, ok := window.completedPNG("current", 0)
+			if !ok {
+				t.Fatal("invalid fixture")
+			}
+			path := filepath.Join(t.TempDir(), "delivered.png")
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			info := verifiedCopy(path, raw)
+			if info == nil {
+				t.Fatal("delivery verification failed")
+			}
+			if mode == "edited" {
+				modified := bytes.Clone(raw)
+				modified[0] ^= 1
+				if err := os.WriteFile(path, modified, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "identical" {
+					if err := os.WriteFile(path, raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := img.cleanup(path, info); !errors.Is(err, errOutputChanged) || !matchesFile(source, raw) {
+				t.Fatal("cleaned source after delivery changed")
+			}
+		})
+	}
+}

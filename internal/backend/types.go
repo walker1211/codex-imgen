@@ -18,21 +18,24 @@ func Retryable(err error) bool {
 type PhaseRecorder func(phase string, occurredAt time.Time, detail string)
 
 type GenerateRequest struct {
-	Prompt      string
-	Images      []string
-	Mask        string
-	Model       string
-	CWD         string
-	JobID       string
-	ImageIndex  int
-	Attempt     int
-	RecordPhase PhaseRecorder
+	Prompt       string
+	Images       []string
+	Mask         string
+	Model        string
+	CWD          string
+	JobID        string
+	ImageIndex   int
+	Attempt      int
+	CheckStart   func(context.Context) error
+	StartProcess func(context.Context, func() error) error
+	RecordPhase  PhaseRecorder
 }
 
 type GenerateResult struct {
 	Usage     *result.ImageUsage
 	Path      string
 	URI       string
+	MIME      string
 	RawOutput string
 }
 

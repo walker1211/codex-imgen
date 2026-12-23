@@ -71,7 +71,7 @@ func TestExtractImageResultReturnsErrorWhenPathMissing(t *testing.T) {
 	}
 }
 
-func TestExtractImageResultIncludesAgentMessageWhenPathMissing(t *testing.T) {
+func TestExtractImageResultOmitsAgentMessageWhenPathMissing(t *testing.T) {
 	output := `{"type":"thread.started","thread_id":"019e9705-aab1-7720-aa88-63ca772101b1"}
 {"type":"item.completed","item":{"type":"agent_message","text":"image_gen returned TooManyRequests; retry later"}}
 `
@@ -80,7 +80,29 @@ func TestExtractImageResultIncludesAgentMessageWhenPathMissing(t *testing.T) {
 	if !errors.Is(err, ErrImagePathNotFound) {
 		t.Fatalf("error = %v, want ErrImagePathNotFound", err)
 	}
-	if !strings.Contains(err.Error(), "TooManyRequests") {
-		t.Fatalf("error = %q, want TooManyRequests detail", err.Error())
+	if strings.Contains(err.Error(), "TooManyRequests") {
+		t.Fatal("agent text exposed")
+	}
+}
+
+func TestExtractImageResultRejectsAmbiguity(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "generated_images", "current")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.png", "z.png"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, out := range []string{
+		`{"type":"thread.started","thread_id":"current"}`,
+		"Saved to: file:///first.png\nSaved to: file:///last.png",
+		"Saved to: file:///invalid%xx",
+	} {
+		if _, err := ExtractImageResult(out, home); err != ErrImagePathNotFound {
+			t.Fatal("expected a safe parser failure")
+		}
 	}
 }

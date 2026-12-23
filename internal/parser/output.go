@@ -3,11 +3,9 @@ package parser
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -23,119 +21,89 @@ type threadStartedEvent struct {
 	ThreadID string `json:"thread_id"`
 }
 
-type itemCompletedEvent struct {
-	Type string `json:"type"`
-	Item struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"item"`
-}
-
+// ExtractImageResult identifies a single candidate. The backend must still
+// check the invocation's snapshot and decode the file before delivery.
 func ExtractImageResult(output string, codexHome string) (ImageResult, error) {
+	thread, valid := OutputThread(output)
+	if !valid {
+		return ImageResult{}, ErrImagePathNotFound
+	}
+	var saved ImageResult
 	lines := strings.Split(output, "\n")
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "Saved to: file://") {
-			uri := strings.TrimSpace(strings.TrimPrefix(trimmed, "Saved to:"))
-			return imageResultFromURI(uri)
-		}
-		if trimmed == "Saved to:" && i+1 < len(lines) {
-			uri := strings.TrimSpace(lines[i+1])
-			if strings.HasPrefix(uri, "file://") {
-				return imageResultFromURI(uri)
-			}
-		}
-	}
-
-	if codexHome != "" {
-		if threadID := ThreadID(output); threadID != "" {
-			if result, err := imageResultFromThreadDirectory(codexHome, threadID); err == nil {
-				return result, nil
-			}
-		}
-	}
-
-	if message := extractLastAgentMessage(lines); message != "" {
-		return ImageResult{}, fmt.Errorf("%w: %s", ErrImagePathNotFound, message)
-	}
-	return ImageResult{}, ErrImagePathNotFound
-}
-
-func extractLastAgentMessage(lines []string) string {
-	var message string
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "Saved to:")
+		if !ok {
 			continue
 		}
-
-		var event itemCompletedEvent
-		if err := json.Unmarshal([]byte(trimmed), &event); err != nil {
-			continue
+		if value == "" && i+1 < len(lines) {
+			value = lines[i+1]
 		}
-		if event.Type == "item.completed" && event.Item.Type == "agent_message" {
-			text := strings.TrimSpace(event.Item.Text)
-			if text != "" {
-				message = text
-			}
+		uri := strings.TrimSpace(value)
+		u, err := url.Parse(uri)
+		if err != nil || !strings.HasPrefix(uri, "file://") || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+			!filepath.IsAbs(u.Path) || filepath.Clean(u.Path) != u.Path || (saved.Path != "" && saved.Path != u.Path) {
+			return ImageResult{}, ErrImagePathNotFound
 		}
+		saved = ImageResult{URI: uri, Path: u.Path}
 	}
-	return message
+	if codexHome == "" && saved.Path != "" {
+		return saved, nil
+	}
+	if thread == "" && saved.Path != "" {
+		thread = filepath.Base(filepath.Dir(saved.Path))
+	}
+	if codexHome == "" || !validThread(thread) {
+		return ImageResult{}, ErrImagePathNotFound
+	}
+	dir := filepath.Join(codexHome, "generated_images", thread)
+	if saved.Path != "" && filepath.Dir(saved.Path) != dir {
+		return ImageResult{}, ErrImagePathNotFound
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || !entries[0].Type().IsRegular() {
+		return ImageResult{}, ErrImagePathNotFound
+	}
+	switch strings.ToLower(filepath.Ext(entries[0].Name())) {
+	case ".png", ".jpg", ".jpeg", ".webp":
+	default:
+		return ImageResult{}, ErrImagePathNotFound
+	}
+	path := filepath.Join(dir, entries[0].Name())
+	if saved.Path != "" && saved.Path != path {
+		return ImageResult{}, ErrImagePathNotFound
+	}
+	return ImageResult{Path: path, URI: (&url.URL{Scheme: "file", Path: path}).String()}, nil
 }
 
-func ThreadID(output string) string {
+func validThread(thread string) bool {
+	return filepath.IsLocal(thread) && filepath.Base(thread) == thread && thread != "."
+}
+
+// OutputThread distinguishes no thread event ("", true) from invalid or
+// conflicting events ("", false). Ambiguous runs must never be replayed.
+func OutputThread(output string) (string, bool) {
+	var thread string
 	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		if !strings.HasPrefix(trimmed, "{") {
 			continue
 		}
-
 		var event threadStartedEvent
 		if err := json.Unmarshal([]byte(trimmed), &event); err != nil {
+			// A truncated event or a non-string ID still indicates that
+			// execution may already have produced an image.
+			if event.Type == "thread.started" || strings.Contains(trimmed, "thread.started") {
+				return "", false
+			}
 			continue
 		}
-		if event.Type == "thread.started" && filepath.IsLocal(event.ThreadID) && filepath.Base(event.ThreadID) == event.ThreadID && event.ThreadID != "." {
-			return event.ThreadID
-		}
-	}
-	return ""
-}
-
-func imageResultFromThreadDirectory(codexHome string, threadID string) (ImageResult, error) {
-	dir := filepath.Join(codexHome, "generated_images", threadID)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ImageResult{}, ErrImagePathNotFound
-	}
-
-	var names []string
-	for _, entry := range entries {
-		if entry.IsDir() {
+		if event.Type != "thread.started" {
 			continue
 		}
-		name := entry.Name()
-		if strings.HasSuffix(strings.ToLower(name), ".png") || strings.HasSuffix(strings.ToLower(name), ".jpg") || strings.HasSuffix(strings.ToLower(name), ".jpeg") || strings.HasSuffix(strings.ToLower(name), ".webp") {
-			names = append(names, name)
+		if !validThread(event.ThreadID) || (thread != "" && event.ThreadID != thread) {
+			return "", false
 		}
+		thread = event.ThreadID
 	}
-	if len(names) == 0 {
-		return ImageResult{}, ErrImagePathNotFound
-	}
-
-	sort.Strings(names)
-	path := filepath.Join(dir, names[len(names)-1])
-	uri := (&url.URL{Scheme: "file", Path: path}).String()
-	return ImageResult{URI: uri, Path: path}, nil
-}
-
-func imageResultFromURI(uri string) (ImageResult, error) {
-	parsed, err := url.Parse(uri)
-	if err != nil {
-		return ImageResult{}, err
-	}
-
-	return ImageResult{
-		URI:  uri,
-		Path: parsed.Path,
-	}, nil
+	return thread, true
 }

@@ -185,7 +185,7 @@ func TestImagesAPILocalGuards(t *testing.T) {
 
 func TestCodexPruningPreservesPaidOutputsAndWrites(t *testing.T) {
 	dir := t.TempDir()
-	files := []string{"imgen-abc.png", ".imgen-123.part", "a.png", "b.png"}
+	files := []string{"imgen-abc.png", ".imgen-123.part", "a.png", "b.png", "notes.txt", "imgen-abc.jpg", "imgen-abc.webp", ".codex-123.part"}
 	for _, name := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
 			t.Fatal(err)
@@ -194,13 +194,13 @@ func TestCodexPruningPreservesPaidOutputsAndWrites(t *testing.T) {
 	if err := pruneDeliveryDir(dir, 1); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range files[:2] {
+	for _, name := range files {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatal("paid output removed")
 		}
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 3 {
-		t.Fatal("ordinary retention changed")
+	if entries, _ := os.ReadDir(dir); len(entries) != len(files) {
+		t.Fatal("unowned file removed")
 	}
 }
 

@@ -168,3 +168,15 @@ func waitForQueuedTestWorkers(t *testing.T, wg *sync.WaitGroup) {
 		t.Fatal("Generate calls did not finish")
 	}
 }
+
+func TestQueuedGeneratorSkipsCancelledRequestWithFreeSlot(t *testing.T) {
+	fake := &scriptedQueuedTestGenerator{}
+	queue := NewQueuedGenerator(fake, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 64 {
+		if _, err := queue.Generate(ctx, GenerateRequest{}); !errors.Is(err, context.Canceled) || fake.calls != 0 {
+			t.Fatal("cancelled request entered the backend")
+		}
+	}
+}

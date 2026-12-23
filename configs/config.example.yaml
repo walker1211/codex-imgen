@@ -15,7 +15,7 @@ scheduler:
   max_count_per_job: 10 # submit async 单个 job 最多生成多少张图
   maintenance_interval: 5m # 后台维护任务执行间隔
   task_lease_timeout: 30m # 后台任务租约超时时间
-  max_attempts: 3 # 总尝试次数；3 表示首次尝试加最多两次重试
+  max_attempts: 3 # Codex 进程启动总尝试次数，含首次。仅明确启动失败时重试
 
 backend:
   type: built_in_codex # 默认 Codex CLI。可选 openai 或 relay，鉴权信息见 .example.env
@@ -33,8 +33,8 @@ backend:
   cwd: "" # Codex CLI 工作目录；为空时使用当前进程工作目录
   timeout: 300s # 单次 Codex 或 Images API 调用超时时间
   delivery_dir: "" # 可选：生成后复制图片到该目录；OpenClaw/TG 可指向其允许发送的 workspace/media 目录
-  delivery_max_files: 200 # delivery_dir 非空时最多保留的投递文件数；0 表示不自动清理
-  cleanup_source_thread_dir: false # delivery_dir 非空且复制成功后，是否删除 Codex generated_images 中本次图片所在的 thread 目录
+  delivery_max_files: 200 # Codex 历史投递保留目标，保护活动批次，0 关闭自动清理
+  cleanup_source_thread_dir: false # 核实投递副本后，仅清理未变化的单张源图及空目录
   prompt:
     prefix: "$imagegen" # 自动加到 prompt 前面的前缀
     prelude: | # 固定提示词说明，用于统一默认风格和输出约束
