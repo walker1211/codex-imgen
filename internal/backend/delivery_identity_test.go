@@ -3,13 +3,103 @@ package backend
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/walker1211/codex-imgen/internal/codex"
+	"github.com/walker1211/codex-imgen/internal/config"
 )
+
+func TestImagesAPIReadsPinnedReference(t *testing.T) {
+	raw := samplePNG(t)
+	var other bytes.Buffer
+	if err := png.Encode(&other, image.NewGray(image.Rect(0, 0, 3, 1))); err != nil {
+		t.Fatal(err)
+	}
+	a, b := t.TempDir(), t.TempDir()
+	g := BuiltinCodex{CodexHome: t.TempDir(), DeliveryDir: a, DeliveryMaxFiles: 1, Runner: fakeImageRunner(t, "first", raw)}
+	old, err := g.Generate(t.Context(), GenerateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(b, filepath.Base(old.Path))
+	if err := os.WriteFile(target, other.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(b, "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(b, "sub"), filepath.Join(a, "link")); err != nil {
+		t.Skip("symlinks unavailable")
+	}
+	input := a + "/link/../" + filepath.Base(old.Path)
+	if !matchesFile(input, other.Bytes()) {
+		t.Skip("platform normalizes parent before resolving symlink")
+	}
+	ch := make(chan []byte, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f, _, err := r.FormFile("image")
+		if err != nil {
+			t.Error("no upload")
+			return
+		}
+		defer f.Close()
+		data, err := io.ReadAll(f)
+		if err != nil {
+			t.Error("bad upload")
+			return
+		}
+		ch <- data
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"b64_json": raw}}})
+	}))
+	defer srv.Close()
+	api, err := NewImagesAPI(srv.URL, "fixture", config.ImageOptions{Model: "fixture"}, t.TempDir(), "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, release := WithDeliveryBatch(t.Context())
+	defer release()
+	req := GenerateRequest{Images: []string{input}, Prompt: "edit"}
+	if err := ProtectBatchInputs(ctx, api, req.Images); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if _, err := api.Generate(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(<-ch, other.Bytes()) {
+			t.Fatal("uploaded an unpinned image")
+		}
+		if i == 0 {
+			g.Runner = fakeImageRunner(t, "next", raw)
+			if _, err := g.Generate(t.Context(), GenerateRequest{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(old.Path); !os.IsNotExist(err) {
+				t.Fatal("unrelated file was pinned")
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(b, "new.png"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(b, "new.png"), target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Generate(ctx, req); !errors.Is(err, ErrImagesAPI) || len(ch) != 0 {
+		t.Fatal("replaced input submitted")
+	}
+}
 
 func TestDeliveryAliasSwitchKeepsWholeBatch(t *testing.T) {
 	a, b, d := t.TempDir(), t.TempDir(), t.TempDir()
@@ -118,6 +208,45 @@ func TestCodexUsesPrivateReferenceAcrossConcurrentSourceEdit(t *testing.T) {
 	}
 }
 
+func TestImagesAPISameSizeRewriteCannotChangeBatch(t *testing.T) {
+	ref := filepath.Join(t.TempDir(), "ref.png")
+	raw := samplePNG(t)
+	if err := os.WriteFile(ref, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"b64_json": raw}}})
+	}))
+	defer srv.Close()
+	g, err := NewImagesAPI(srv.URL, "test", config.ImageOptions{Model: "test"}, t.TempDir(), "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, release := WithDeliveryBatch(t.Context())
+	defer release()
+	req := GenerateRequest{Images: []string{ref}, Prompt: "fixture"}
+	if _, err := g.Generate(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	newRaw := bytes.Clone(raw)
+	newRaw[len(newRaw)-1] ^= 1
+	if err := os.WriteFile(ref, newRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ref, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Generate(ctx, req); !errors.Is(err, ErrImagesAPI) || calls.Load() != 1 {
+		t.Fatal("same-length replacement was transmitted")
+	}
+}
+
 func TestRelativeDeliveryDoesNotFollowSwitchedPWD(t *testing.T) {
 	a, b, base := t.TempDir(), t.TempDir(), t.TempDir()
 	alias := filepath.Join(base, "cwd")
@@ -145,6 +274,41 @@ func TestRelativeDeliveryDoesNotFollowSwitchedPWD(t *testing.T) {
 	two, err := gen.Generate(ctx, GenerateRequest{})
 	if err != nil || !matchesFile(one.Path, raw) || !matchesFile(two.Path, raw) {
 		t.Fatal("relative delivery changed with PWD")
+	}
+}
+
+func TestAPIResolvesDeliveryBeforeSending(t *testing.T) {
+	a, b, root := t.TempDir(), t.TempDir(), t.TempDir()
+	alias := filepath.Join(root, "out")
+	if os.Symlink(a, alias) != nil {
+		t.Skip("symlinks unavailable")
+	}
+	raw := samplePNG(t)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			if os.Remove(alias) != nil || os.Symlink(b, alias) != nil {
+				t.Error("could not switch symlink")
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"b64_json": raw}}})
+	}))
+	defer srv.Close()
+	g, err := NewImagesAPI(srv.URL, "test", config.ImageOptions{Model: "test"}, alias, "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, release := WithDeliveryBatch(t.Context())
+	defer release()
+	for range 2 {
+		got, err := g.Generate(ctx, GenerateRequest{Prompt: "fixture"})
+		if err != nil || !matchesFile(got.Path, raw) {
+			t.Fatal("lost paid output")
+		}
+	}
+	if entries, err := os.ReadDir(a); err != nil || len(entries) != 2 || calls.Load() != 2 {
+		t.Fatal("changed delivery location")
 	}
 }
 
@@ -199,6 +363,61 @@ func TestCodexRelativeReferenceCannotSwitchDirectory(t *testing.T) {
 			}
 		}
 		release()
+	}
+}
+
+func TestDeliveryResolvesLinksBeforeParent(t *testing.T) {
+	base, real := t.TempDir(), t.TempDir()
+	for _, p := range []string{filepath.Join(real, "sub"), filepath.Join(real, "out"), filepath.Join(base, "out")} {
+		if err := os.Mkdir(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(base, "link")
+	if os.Symlink(filepath.Join(real, "sub"), alias) != nil {
+		t.Skip("symlinks unavailable")
+	}
+	t.Chdir(alias)
+	t.Setenv("PWD", alias)
+	expected, err := filepath.EvalSymlinks(filepath.Join(real, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := samplePNG(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"b64_json": raw}}})
+	}))
+	defer srv.Close()
+	t.Setenv("HOME", base)
+	t.Setenv("USERPROFILE", base)
+	cfgFile := filepath.Join(base, "test.yaml")
+	if err := os.WriteFile(cfgFile, []byte("backend:\n  delivery_dir: ~/link/../out\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("IMGEN_DELIVERY_DIR", "")
+	cfg, err := config.Load(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("IMGEN_DELIVERY_DIR", "~/link/../out")
+	fromEnv, err := config.Load(filepath.Join(base, "missing.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{"../out", alias + "/../out", cfg.Backend.DeliveryDir, fromEnv.Backend.DeliveryDir} {
+		g, err := NewImagesAPI(srv.URL, "test", config.ImageOptions{Model: "test"}, out, "", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, gen := range []Generator{g, BuiltinCodex{CodexHome: t.TempDir(), DeliveryDir: out, DeliveryMaxFiles: 1, Runner: fakeImageRunner(t, "one", raw)}} {
+			got, err := gen.Generate(t.Context(), GenerateRequest{Prompt: "fixture"})
+			if err != nil || filepath.Dir(got.Path) != expected || !matchesFile(got.Path, raw) {
+				t.Fatal("wrong output directory")
+			}
+		}
+	}
+	if files, err := os.ReadDir(filepath.Join(base, "out")); err != nil || len(files) != 0 {
+		t.Fatal("unrelated directory changed")
 	}
 }
 

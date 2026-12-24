@@ -172,7 +172,9 @@ func TestImagesAPILocalGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []string{"link.png", out, "../other.png"} {
-		if _, err = g.readImage(p, 1024); err == nil {
+		ctx, release := WithDeliveryBatch(t.Context())
+		defer release()
+		if err = g.protectInputs(ctx, []string{p}); err == nil {
 			t.Fatal("read outside staging root")
 		}
 	}

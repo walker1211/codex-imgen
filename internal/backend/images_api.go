@@ -9,9 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/png"
 	"io"
-	"io/fs"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -24,13 +22,13 @@ import (
 	"time"
 
 	"github.com/walker1211/codex-imgen/internal/config"
+	"github.com/walker1211/codex-imgen/internal/files"
 	"github.com/walker1211/codex-imgen/internal/result"
 )
 
 const (
-	maxImageBytes    = 32 << 20
+	maxImageBytes    = files.MaxImageBytes
 	maxResponseBytes = 48 << 20
-	maxImagePixels   = 24_000_000
 )
 
 var (
@@ -71,11 +69,7 @@ func NewImagesAPI(base, key string, options config.ImageOptions, outputDir, inpu
 	if outputDir == "" {
 		return nil, fmt.Errorf("%w: output directory required", ErrImagesAPI)
 	}
-	dir, err := filepath.Abs(outputDir)
-	if err != nil {
-		return nil, fmt.Errorf("%w: invalid output directory", ErrImagesAPI)
-	}
-	return &ImagesAPI{base: u.String(), key: key, options: options, outputDir: dir, inputDir: inputDir,
+	return &ImagesAPI{base: u.String(), key: key, options: options, outputDir: outputDir, inputDir: inputDir,
 		client: &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
@@ -86,7 +80,9 @@ func (g *ImagesAPI) Generate(ctx context.Context, req GenerateRequest) (Generate
 	if strings.TrimSpace(req.Prompt) == "" {
 		return GenerateResult{}, fmt.Errorf("%w: prompt required", ErrImagesAPI)
 	}
-	body, kind, err := g.body(req)
+	ctx, release := WithDeliveryBatch(ctx)
+	defer release()
+	body, kind, err := g.body(ctx, req)
 	if err != nil {
 		return GenerateResult{}, err
 	}
@@ -103,16 +99,21 @@ func (g *ImagesAPI) Generate(ctx context.Context, req GenerateRequest) (Generate
 	request.Header.Set("Authorization", "Bearer "+g.key)
 	request.Header.Set("Accept", "application/json")
 	// Reserve a private, unique output before sending a billable request.
-	if os.MkdirAll(g.outputDir, 0700) != nil {
+	batch := ctx.Value(deliveryBatchKey{}).(*deliveryBatch)
+	target, err := batch.protect(g.outputDir, false)
+	if err != nil {
 		return GenerateResult{}, fmt.Errorf("%w: output directory unavailable", ErrImagesAPI)
 	}
-	file, err := os.CreateTemp(g.outputDir, ".imgen-*.part")
+	output, err := target.reserveOutput()
 	if err != nil {
 		return GenerateResult{}, fmt.Errorf("%w: output unavailable", ErrImagesAPI)
 	}
-	tmp := file.Name()
-	defer os.Remove(tmp)
-	defer file.Close()
+	defer output.release()
+	if req.CheckStart != nil {
+		if err := req.CheckStart(ctx); err != nil {
+			return GenerateResult{}, fmt.Errorf("%w: %w", ErrImagesAPI, err)
+		}
+	}
 	resp, err := g.client.Do(request)
 	if err != nil {
 		return GenerateResult{}, transportError(ctx, err)
@@ -136,14 +137,18 @@ func (g *ImagesAPI) Generate(ctx context.Context, req GenerateRequest) (Generate
 		return GenerateResult{}, fmt.Errorf("%w: invalid image response", ErrImagesAPI)
 	}
 	raw, err := base64.StdEncoding.DecodeString(response.Data[0].B64)
-	if err != nil || !validPNG(raw) {
-		return GenerateResult{}, fmt.Errorf("%w: expected one valid base64 PNG", ErrImagesAPI)
+	if err != nil {
+		return GenerateResult{}, fmt.Errorf("%w: invalid base64 image", ErrImagesAPI)
+	}
+	ext := files.ImageExtension(raw)
+	if ext == "" {
+		return GenerateResult{}, fmt.Errorf("%w: invalid or oversized image response", ErrImagesAPI)
 	}
 	if ctx.Err() != nil {
 		return GenerateResult{}, fmt.Errorf("%w: %w", ErrImagesAPI, ctx.Err())
 	}
-	path := filepath.Join(g.outputDir, "imgen-"+rand.Text()+".png")
-	if _, err = file.Write(raw); err != nil || file.Close() != nil || os.Rename(tmp, path) != nil {
+	path, err := output.publish("imgen-"+rand.Text()+ext, raw)
+	if err != nil {
 		return GenerateResult{}, fmt.Errorf("%w: cannot save image", ErrImagesAPI)
 	}
 	return GenerateResult{Path: path, URI: (&url.URL{Scheme: "file", Path: path}).String(), Usage: response.Usage}, nil
@@ -159,27 +164,7 @@ func transportError(ctx context.Context, err error) error {
 	return fmt.Errorf("%w: transport failure, billing unknown", ErrImagesAPI)
 }
 
-func validPNG(raw []byte) bool {
-	return decodePNG(raw) != nil
-}
-
-// Bound the decoded size and verify the full PNG, including compressed data.
-func decodePNG(raw []byte) image.Image {
-	if len(raw) == 0 || len(raw) > maxImageBytes {
-		return nil
-	}
-	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
-		return nil
-	}
-	img, err := png.Decode(bytes.NewReader(raw))
-	if err != nil {
-		return nil
-	}
-	return img
-}
-
-func (g *ImagesAPI) body(req GenerateRequest) ([]byte, string, error) {
+func (g *ImagesAPI) body(ctx context.Context, req GenerateRequest) ([]byte, string, error) {
 	fields := map[string]any{"prompt": req.Prompt, "model": g.options.Model, "n": 1, "output_format": "png"}
 	if g.options.Size != "" {
 		fields["size"] = g.options.Size
@@ -205,18 +190,21 @@ func (g *ImagesAPI) body(req GenerateRequest) ([]byte, string, error) {
 	if len(req.Images) > 1 {
 		name = "image[]"
 	}
-	files := req.Images
+	inputs := req.Images
 	if req.Mask != "" {
-		files = []string{req.Images[0], req.Mask}
+		inputs = []string{req.Images[0], req.Mask}
+	}
+	if err := g.protectInputs(ctx, inputs); err != nil {
+		return nil, "", fmt.Errorf("%w: invalid local reference", ErrImagesAPI)
 	}
 	var bounds image.Rectangle
-	for i, p := range files {
-		data, err := g.readImage(p, maxImageBytes-buf.Len())
+	for i, p := range inputs {
+		data, err := g.readImage(ctx, p, maxImageBytes-buf.Len())
 		if err != nil {
 			return nil, "", err
 		}
 		if req.Mask != "" {
-			img := decodePNG(data)
+			img := files.DecodePNG(data)
 			if img == nil {
 				return nil, "", fmt.Errorf("%w: masked edits require valid PNGs within the pixel limit", ErrImagesAPI)
 			}
@@ -278,52 +266,88 @@ func hasTransparentPixel(img image.Image) bool {
 	return false
 }
 
-func (g *ImagesAPI) readImage(path string, limit int) ([]byte, error) {
-	invalid := fmt.Errorf("%w: invalid or oversized local image", ErrImagesAPI)
-	if g.inputDir != "" {
-		// Service paths must stay under the staging root, including through symlinks.
-		if filepath.IsAbs(path) {
-			root, err := filepath.Abs(g.inputDir)
+func (g *ImagesAPI) serviceInput(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		// Service jobs store physical absolute paths. In-process callers can
+		// also pass a path prefixed with the configured directory spelling.
+		if relative, ok := strings.CutPrefix(path, g.inputDir+string(os.PathSeparator)); ok {
+			path = relative
+		} else {
+			root, err := files.ResolveDirectory(g.inputDir)
 			if err != nil {
-				return nil, invalid
+				return "", err
 			}
 			path, err = filepath.Rel(root, path)
 			if err != nil {
-				return nil, invalid
+				return "", err
 			}
 		}
-		if !filepath.IsLocal(path) {
-			return nil, invalid
+	}
+	if !filepath.IsLocal(path) {
+		return "", errors.New("invalid reference")
+	}
+	return path, nil
+}
+
+func (g *ImagesAPI) protectInputs(ctx context.Context, images []string) error {
+	batch, _ := ctx.Value(deliveryBatchKey{}).(*deliveryBatch)
+	if batch == nil {
+		return errors.New("missing delivery batch")
+	}
+	if g.inputDir == "" {
+		return batch.protectReferences(ctx, "", images)
+	}
+	root, err := os.OpenRoot(g.inputDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, image := range images {
+		path, err := g.serviceInput(image)
+		if err != nil {
+			return err
 		}
-		root, err := os.OpenRoot(g.inputDir)
+		if err := batch.pin(ctx, path, root); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Use the pinned descriptor directly. Reopening a cleaned pathname can
+// select a different file after a symlink or a rename. SectionReader keeps
+// parallel requests from sharing a seek offset.
+func (g *ImagesAPI) readImage(ctx context.Context, path string, limit int) ([]byte, error) {
+	invalid := fmt.Errorf("%w: invalid or oversized local image", ErrImagesAPI)
+	if g.inputDir != "" {
+		var err error
+		path, err = g.serviceInput(path)
 		if err != nil {
 			return nil, invalid
 		}
-		defer root.Close()
-		return readRegularImage(root.FS(), path, limit)
 	}
-	return readRegularImage(os.DirFS(filepath.Dir(path)), filepath.Base(path), limit)
-}
-
-func readRegularImage(root fs.FS, path string, limit int) ([]byte, error) {
-	invalid := fmt.Errorf("%w: invalid or oversized local image", ErrImagesAPI)
-	path = filepath.ToSlash(path)
-	stat, err := fs.Stat(root, path)
-	if err != nil || !stat.Mode().IsRegular() || stat.Size() > int64(limit) {
+	batch, ok := ctx.Value(deliveryBatchKey{}).(*deliveryBatch)
+	if !ok {
 		return nil, invalid
 	}
-	f, err := root.Open(path)
-	if err != nil {
+	ref := batch.reference(path)
+	if ref == nil || ref.info.Size() <= 0 || ref.info.Size() > int64(limit) {
 		return nil, invalid
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > int64(limit) {
+	data, err := io.ReadAll(io.NewSectionReader(ref.file, 0, ref.info.Size()))
+	if err != nil || int64(len(data)) != ref.info.Size() {
 		return nil, invalid
 	}
-	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
-	if err != nil || len(data) > limit {
+	if !ref.unchanged() {
 		return nil, invalid
 	}
+	// Size and timestamps alone cannot detect same-length in-place edits.
+	digest := imageDigest(data)
+	ref.mu.Lock()
+	defer ref.mu.Unlock()
+	if ref.digest != "" && digest != ref.digest {
+		return nil, invalid
+	}
+	ref.digest = digest
 	return data, nil
 }

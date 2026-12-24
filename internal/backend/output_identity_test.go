@@ -3,15 +3,101 @@ package backend
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"image"
+	"image/jpeg"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/walker1211/codex-imgen/internal/codex"
+	"github.com/walker1211/codex-imgen/internal/config"
 )
+
+func TestImagesAPIProtectsReplacedReservation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows disallows moving an open reservation")
+	}
+	var jpg bytes.Buffer
+	if err := jpeg.Encode(&jpg, image.NewGray(image.Rect(0, 0, 2, 1)), nil); err != nil {
+		t.Fatal(err)
+	}
+	webp, err := base64.StdEncoding.DecodeString("UklGRh4AAABXRUJQVlA4TBEAAAAvAQAAAAdQmkrUqv+BiOh/AAA=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, ext string
+		raw       []byte
+	}{
+		{"remove", ".jpg", jpg.Bytes()},
+		{"move", ".webp", webp},
+		{"edit", ".png", samplePNG(t)},
+		{"failed", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			moved := filepath.Join(dir, "moved")
+			notes := []byte("unrelated content")
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				parts, err := filepath.Glob(filepath.Join(dir, ".imgen-*.part"))
+				if err != nil || len(parts) != 1 {
+					t.Error("output not reserved before send")
+					return
+				}
+				switch tc.name {
+				case "remove", "failed":
+					err = os.Remove(parts[0])
+				case "move":
+					err = os.Rename(parts[0], moved)
+				}
+				if err != nil || os.WriteFile(parts[0], notes, 0600) != nil {
+					t.Error("replacement failed")
+					return
+				}
+				if tc.raw == nil {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"b64_json": tc.raw}}}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			g, err := NewImagesAPI(server.URL, "test", config.ImageOptions{Model: "test"}, dir, "", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := g.Generate(t.Context(), GenerateRequest{Prompt: "test"})
+			if calls.Load() != 1 {
+				t.Fatal("billable request replayed")
+			}
+			if tc.raw == nil {
+				if !errors.Is(err, ErrImagesAPI) || Retryable(err) || got.Path != "" {
+					t.Error("incorrect failed response")
+				}
+			} else if err != nil || filepath.Ext(got.Path) != tc.ext || !matchesFile(got.Path, tc.raw) {
+				t.Error("did not deliver the verified response")
+			}
+			parts, err := filepath.Glob(filepath.Join(dir, ".imgen-*.part"))
+			if err != nil || len(parts) != 1 || !matchesFile(parts[0], notes) {
+				t.Error("replaced file modified, published or deleted")
+			}
+			if tc.name == "move" && !matchesFile(moved, nil) {
+				t.Error("wrote through a moved reservation")
+			}
+		})
+	}
+}
 
 func TestCodexRejectsReplacedGenerationRoot(t *testing.T) {
 	if runtime.GOOS == "windows" {

@@ -3,13 +3,17 @@ package backend
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/walker1211/codex-imgen/internal/codex"
+	"github.com/walker1211/codex-imgen/internal/config"
 )
 
 func pruneDeliveryDir(path string, maxFiles int) error {
@@ -62,6 +66,58 @@ func TestReferenceSurvivesDifferentDeliveryDirectory(t *testing.T) {
 			}
 			if _, err := os.Stat(old.Path); !os.IsNotExist(err) {
 				t.Fatal("reference remained pinned after return")
+			}
+		})
+	}
+}
+
+func TestImagesAPIProtectsManagedInputAcrossCalls(t *testing.T) {
+	raw := samplePNG(t)
+	for _, mode := range []string{"sync", "service"} {
+		t.Run(mode, func(t *testing.T) {
+			a := BuiltinCodex{CodexHome: t.TempDir(), Runner: fakeImageRunner(t, "first", raw), DeliveryDir: t.TempDir(), DeliveryMaxFiles: 1}
+			old, err := a.Generate(t.Context(), GenerateRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			in, path := "", old.Path
+			if mode == "service" {
+				in, path = a.DeliveryDir, filepath.Base(old.Path)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/images/edits" {
+					t.Error("expected edit")
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"b64_json": raw}}})
+			}))
+			defer server.Close()
+			g, err := NewImagesAPI(server.URL, "fixture", config.ImageOptions{Model: "test"}, t.TempDir(), in, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, finish := WithDeliveryBatch(t.Context())
+			defer finish()
+			req := GenerateRequest{Images: []string{path}, Prompt: "edit"}
+			if err := ProtectBatchInputs(ctx, g, req.Images); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := g.Generate(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			a.Runner = fakeImageRunner(t, "second", raw)
+			if _, err := a.Generate(t.Context(), GenerateRequest{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := g.Generate(ctx, req); err != nil {
+				t.Fatal("second edit lost input")
+			}
+			finish()
+			a.Runner = fakeImageRunner(t, "third", raw)
+			if _, err := a.Generate(t.Context(), GenerateRequest{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(old.Path); !os.IsNotExist(err) {
+				t.Fatal("input still pinned")
 			}
 		})
 	}
