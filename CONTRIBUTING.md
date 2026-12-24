@@ -56,6 +56,12 @@ bash ./scripts/ci-local.sh
 
 This runs the repository's local validation flow, including formatting, vetting, tests, build checks, and the configured secret scan.
 
+CI also runs a native Windows filesystem job. From the repository root on Windows, use PowerShell 7 to repeat its focused tests for process and reference locks, image cleanup, and directory replacement. The temporary directory must support hard links. The script runs each required case three times and fails if a case is missing or skipped.
+
+```powershell
+./scripts/test-windows-filesystem.ps1
+```
+
 You can also run focused Go checks while developing:
 
 ```bash

@@ -209,6 +209,55 @@ func TestOutputPublicationNeverReplacesExistingFile(t *testing.T) {
 	}
 }
 
+// Swap between reservations, when Windows also permits renaming the directory.
+// Even a hard link to the genuine marker must not authorize the new directory.
+func TestOutputDirectoryReplacedBetweenDeliveries(t *testing.T) {
+	base := t.TempDir()
+	dir, prior := filepath.Join(base, "out"), filepath.Join(base, "prior")
+	batch := newDeliveryBatch()
+	defer batch.finish()
+	img := verifiedImage{data: samplePNG(t), ext: ".png"}
+	first, err := batch.writeDeliveryImage(dir, 1, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := batch.protect(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, prior); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := batchMarker(dir, target.prefix)
+	if err := os.Link(batchMarker(prior, target.prefix), marker); err != nil {
+		t.Fatal(err)
+	}
+	notes := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(notes, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := target.reserveOutput(); err == nil {
+		out.release()
+		t.Fatal("stale target reserved a file in the replacement directory")
+	}
+	if path, err := batch.writeDeliveryImage(dir, 1, img); err == nil || path != "" {
+		t.Fatal("redirected the batch to the replacement directory")
+	}
+	batch.finish()
+	if !matchesFile(filepath.Join(prior, filepath.Base(first)), img.data) || !matchesFile(notes, []byte("keep")) {
+		t.Fatal("lost the original delivery or unrelated file")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+		t.Fatal("changed the replacement directory")
+	}
+	if current, err := os.Lstat(marker); err != nil || !os.SameFile(current, target.marker) {
+		t.Fatal("removed or replaced another directory's marker")
+	}
+}
+
 func TestOutputDirectorySwapKeepsVerifiedCopy(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("moving open directory")

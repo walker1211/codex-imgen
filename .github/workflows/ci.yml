@@ -45,3 +45,28 @@ jobs:
 
       - name: Build binaries
         run: bash ./build.sh
+
+  windows-filesystem:
+    name: Windows filesystem
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Run go vet on Windows
+        run: go vet ./...
+
+      - name: Test file locks, image cleanup and directory replacement
+        shell: pwsh
+        run: ./scripts/test-windows-filesystem.ps1
+
+      - name: Build on Windows
+        run: go build ./...
