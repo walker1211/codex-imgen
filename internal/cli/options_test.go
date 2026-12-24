@@ -1,6 +1,10 @@
 package cli
 
-import "testing"
+import (
+	"bytes"
+	"errors"
+	"testing"
+)
 
 func TestParseOptionsSubmitCommand(t *testing.T) {
 	cmd, err := ParseCommand([]string{"submit", "--count", "4", "--concurrency", "2", "draw a dragon"})
@@ -38,6 +42,15 @@ func TestParseOptionsRunCommandWithImages(t *testing.T) {
 	}
 	if cmd.Prompt != "draw a dragon" {
 		t.Fatalf("prompt = %q", cmd.Prompt)
+	}
+}
+
+func TestPromptCanContainHelp(t *testing.T) {
+	for _, args := range [][]string{{"--", "help"}, {"--", "--help"}, {"submit", "help"}, {"draw a help icon"}} {
+		cmd, err := ParseCommand(args)
+		if err != nil || cmd.Prompt != args[len(args)-1] {
+			t.Errorf("literal prompt rejected for %q", args)
+		}
 	}
 }
 
@@ -91,6 +104,33 @@ func TestMaskOnlyForOneSynchronousEdit(t *testing.T) {
 	} {
 		if _, err := ParseCommand(args); err == nil {
 			t.Errorf("accepted invalid masked edit %q", args)
+		}
+	}
+}
+
+func TestCommandFlagErrorsHideArgumentValues(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--count", "private-value", "test"}, "--count must be positive"},
+		{[]string{"submit", "--count=private-value", "test"}, "--count must be positive"},
+		{[]string{"--image=", "test"}, "expected a non-empty image path"},
+		{[]string{"--mask=one", "--mask=private-value", "test"}, "expected one non-empty mask path"},
+		{[]string{"submit", "--concurrency=private-value", "test"}, "invalid command flags"},
+		{[]string{"get", "--json=private-value", "job"}, "invalid command flags"},
+		{[]string{"doctor", "--private-flag"}, "invalid command flags"},
+		{[]string{"---private-value"}, "invalid command flags"},
+	} {
+		var out, errOut bytes.Buffer
+		app := App{Stdout: &out, Stderr: &errOut}
+		if app.Run(t.Context(), tc.args) != 1 || out.Len() != 0 || errOut.String() != tc.want+"\n" {
+			t.Errorf("expected only fixed diagnostic %q", tc.want)
+		}
+	}
+	for _, args := range [][]string{{"-h"}, {"--help"}, {"submit", "--help"}, {"serve", "-h"}, {"get", "--help"}, {"doctor", "--help"}} {
+		if _, err := ParseCommand(args); !errors.Is(err, ErrHelp) {
+			t.Error("help no longer works")
 		}
 	}
 }

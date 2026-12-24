@@ -33,12 +33,12 @@ func main() {
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		_, _ = os.Stderr.WriteString(err.Error() + "\n")
+		_, _ = fmt.Fprintln(os.Stderr, "home directory unavailable")
 		os.Exit(1)
 	}
 	cfg, err := config.Load(config.DefaultPath())
 	if err != nil {
-		_, _ = os.Stderr.WriteString(err.Error() + "\n")
+		_, _ = fmt.Fprintln(os.Stderr, "configuration loading failed")
 		os.Exit(1)
 	}
 	if cfg.Server.Listen == "" {

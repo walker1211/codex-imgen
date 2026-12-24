@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -20,6 +21,18 @@ type LocalEngine struct {
 }
 
 func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Result, error) {
+	ctx, finishBatch := backend.WithDeliveryBatch(ctx)
+	defer finishBatch()
+	inputs := req.Images
+	if req.Mask != "" {
+		inputs = append(append([]string(nil), inputs...), req.Mask)
+	}
+	if err := backend.ProtectBatchInputs(ctx, e.Generator, inputs); err != nil {
+		if ctx.Err() != nil {
+			return result.Result{}, ctx.Err()
+		}
+		return result.Result{}, errors.New("reference protection failed")
+	}
 	if req.Count <= 0 {
 		req.Count = 1
 	}
@@ -71,9 +84,8 @@ func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Resul
 	wg.Wait()
 	select {
 	case err := <-errCh:
-		if !e.PreservePaidResults {
-			return result.Result{}, err
-		}
+		// A previous image may already have been delivered and its
+		// verified source cleaned up, including on the Codex backend.
 		res := result.Result{Status: "failed", Count: req.Count, Images: images, Error: err.Error()}
 		for i := range images {
 			switch images[i].Status {

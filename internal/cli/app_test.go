@@ -105,16 +105,24 @@ func TestAppRunPrintsMultiplePaths(t *testing.T) {
 }
 
 func TestAppRunPrintsHelp(t *testing.T) {
-	stdout := &bytes.Buffer{}
-	stderr := &bytes.Buffer{}
-	app := App{Stdout: stdout, Stderr: stderr}
-
-	exitCode := app.Run(context.Background(), []string{"--help"})
-	if exitCode != 0 {
-		t.Fatalf("exitCode = %d", exitCode)
+	for _, args := range [][]string{nil, {"help"}, {"--help"}, {"-h"}} {
+		var stdout, stderr bytes.Buffer
+		engine := &stubEngine{}
+		app := App{Stdout: &stdout, Stderr: &stderr, Engine: engine}
+		if code := app.Run(t.Context(), args); code != 0 || stdout.String() != UsageText() || stderr.Len() != 0 || engine.lastRequest.Count != 0 {
+			t.Errorf("expected help without generation for %q", args)
+		}
 	}
-	if got := stdout.String(); got == "" {
-		t.Fatal("expected help text")
+}
+
+func TestAppRejectsBlankPromptsBeforeGenerationOrStaging(t *testing.T) {
+	for _, args := range [][]string{{""}, {"--backend", "relay", "  "}, {"--", "\u3000"}, {"submit", "--image", "ref.png", "\t\n"}} {
+		var stdout, stderr bytes.Buffer
+		engine, client := &stubEngine{}, &stubClient{}
+		app := App{Stdout: &stdout, Stderr: &stderr, Engine: engine, Client: client}
+		if code := app.Run(t.Context(), args); code == 0 || stdout.Len() != 0 || stderr.String() != "prompt is required\n" || engine.lastRequest.Count != 0 || client.lastCreateCount != 0 {
+			t.Errorf("blank prompt reached a backend or client for %q", args)
+		}
 	}
 }
 
@@ -376,5 +384,49 @@ func TestAppRunDoctorReturnsFailureWhenReportFails(t *testing.T) {
 	}
 	if got := stdout.String(); got != "OpenClaw doctor\n[FAIL] missing message\n" {
 		t.Fatalf("stdout = %q", got)
+	}
+}
+
+func assertRejectedBeforeDispatch(t *testing.T, args []string) {
+	t.Helper()
+	engine := &stubEngine{}
+	client := &stubClient{}
+	var out, errs bytes.Buffer
+	app := App{Engine: engine, Client: client, Stdout: &out, Stderr: &errs}
+	if app.Run(t.Context(), args) == 0 || engine.lastRequest.Prompt != "" || client.lastCreatePrompt != "" {
+		t.Errorf("invalid flags accepted or dispatched: %q", args)
+	}
+}
+
+func TestRejectExplicitNonpositiveCountBeforeDispatch(t *testing.T) {
+	for _, prefix := range [][]string{{"--backend", "relay"}, {"submit"}} {
+		for _, flags := range [][]string{
+			{"--count", "0"},
+			{"--count", "-2"},
+			{"--count", "0", "--count", "1"},
+			{"--count=-1", "--count=1"},
+		} {
+			assertRejectedBeforeDispatch(t, append(append(prefix, flags...), "draw"))
+		}
+		cmd, err := ParseCommand(append(prefix, "draw"))
+		if err != nil || cmd.Count != 1 {
+			t.Fatal("default count changed")
+		}
+		cmd, err = ParseCommand(append(prefix, "--count=2", "--count", "3", "draw"))
+		if err != nil || cmd.Count != 3 {
+			t.Fatal("valid count override changed")
+		}
+	}
+}
+
+func TestRejectBlankImageBeforeDispatch(t *testing.T) {
+	for _, prefix := range [][]string{{"--backend", "relay"}, {"submit"}} {
+		for _, flags := range [][]string{
+			{"--image", ""},
+			{"--image= \t"},
+			{"--image", "ref.png", "--image", " "},
+		} {
+			assertRejectedBeforeDispatch(t, append(append(prefix, flags...), "draw"))
+		}
 	}
 }

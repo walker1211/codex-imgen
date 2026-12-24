@@ -7,6 +7,7 @@ import (
 	"io"
 
 	api "github.com/walker1211/codex-imgen/internal/api"
+	"github.com/walker1211/codex-imgen/internal/backend"
 	"github.com/walker1211/codex-imgen/internal/doctor"
 	"github.com/walker1211/codex-imgen/internal/result"
 )
@@ -174,6 +175,8 @@ func (a App) Run(ctx context.Context, args []string) int {
 		if a.Engine == nil {
 			return a.failWithStderr("not implemented")
 		}
+		ctx, finishBatch := backend.WithDeliveryBatch(ctx)
+		defer finishBatch()
 		res, err := a.Engine.RunSync(ctx, SyncRequest{
 			Prompt:      cmd.Prompt,
 			Images:      cmd.Images,
@@ -186,6 +189,7 @@ func (a App) Run(ctx context.Context, args []string) int {
 				res.OK = false
 				res.Error = err.Error()
 				if err := a.writeStdout(result.RenderJSON(res)); err != nil {
+					backend.PreserveDeliveries(ctx)
 					return 1
 				}
 				return 1
@@ -193,6 +197,7 @@ func (a App) Run(ctx context.Context, args []string) int {
 			for _, item := range res.Images {
 				if item.Status == "done" {
 					if writeErr := a.writeStdoutf("%s\n", item.Path); writeErr != nil {
+						backend.PreserveDeliveries(ctx)
 						return 1
 					}
 				}
@@ -201,10 +206,12 @@ func (a App) Run(ctx context.Context, args []string) int {
 		}
 		if cmd.JSON {
 			if err := a.writeStdout(result.RenderJSON(res)); err != nil {
+				backend.PreserveDeliveries(ctx)
 				return 1
 			}
 		} else {
 			if err := a.writeStdout(result.RenderText(res)); err != nil {
+				backend.PreserveDeliveries(ctx)
 				return 1
 			}
 		}

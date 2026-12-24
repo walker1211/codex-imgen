@@ -4,16 +4,58 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"strconv"
 	"strings"
 )
 
-type imageFlags []string
+// flag includes the rejected argument in parse errors. Keep our own
+// validation diagnostics separately so only fixed messages reach the CLI.
+type commandFlags struct {
+	*flag.FlagSet
+	validationErr error
+}
 
-func (f *imageFlags) String() string { return strings.Join(*f, ",") }
+func newCommandFlags(name string) *commandFlags {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return &commandFlags{FlagSet: fs}
+}
 
-func (f *imageFlags) Set(value string) error {
-	*f = append(*f, value)
-	return nil
+func (fs *commandFlags) validate(name string, set func(string) error) {
+	fs.Func(name, "", func(value string) error {
+		fs.validationErr = set(value)
+		return fs.validationErr
+	})
+}
+
+func (fs *commandFlags) Parse(args []string) error {
+	err := fs.FlagSet.Parse(args)
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	if fs.validationErr != nil {
+		return fs.validationErr
+	}
+	return errors.New("invalid command flags")
+}
+
+func inputFlags(fs *commandFlags, cmd *Command) {
+	fs.validate("image", func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return errors.New("expected a non-empty image path")
+		}
+		cmd.Images = append(cmd.Images, value)
+		return nil
+	})
+	cmd.Count = 1
+	fs.validate("count", func(value string) error {
+		n, err := strconv.ParseInt(value, 0, strconv.IntSize)
+		if err != nil || n <= 0 {
+			return errors.New("--count must be positive")
+		}
+		cmd.Count = int(n)
+		return nil
+	})
 }
 
 var ErrHelp = flag.ErrHelp
@@ -35,8 +77,8 @@ type Command struct {
 }
 
 func ParseCommand(args []string) (Command, error) {
-	if len(args) == 0 {
-		return Command{Name: "run", Count: 1, Concurrency: 2}, nil
+	if len(args) == 0 || args[0] == "help" {
+		return Command{}, ErrHelp
 	}
 	switch args[0] {
 	case "serve":
@@ -54,7 +96,7 @@ func ParseCommand(args []string) (Command, error) {
 	}
 }
 
-func generationFlags(fs *flag.FlagSet, cmd *Command) {
+func generationFlags(fs *commandFlags, cmd *Command) {
 	fs.StringVar(&cmd.Backend, "backend", "", "")
 	fs.StringVar(&cmd.ImageModel, "image-model", "", "")
 	fs.StringVar(&cmd.Quality, "quality", "", "")
@@ -62,8 +104,7 @@ func generationFlags(fs *flag.FlagSet, cmd *Command) {
 }
 
 func parseServe(args []string) (Command, error) {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCommandFlags("serve")
 	var cmd Command
 	cmd.Name = "serve"
 	generationFlags(fs, &cmd)
@@ -74,55 +115,56 @@ func parseServe(args []string) (Command, error) {
 }
 
 func parseSubmit(args []string) (Command, error) {
-	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	cmd := Command{Name: "submit", Count: 1, Concurrency: 2}
-	fs.IntVar(&cmd.Count, "count", 1, "")
-	fs.IntVar(&cmd.Concurrency, "concurrency", 2, "")
+	fs := newCommandFlags("submit")
+	cmd := Command{Name: "submit"}
+	inputFlags(fs, &cmd)
+	fs.IntVar(&cmd.Concurrency, "concurrency", 0, "")
 	fs.BoolVar(&cmd.JSON, "json", false, "")
-	fs.Var((*imageFlags)(&cmd.Images), "image", "")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.parsePrompt(args, &cmd); err != nil {
 		return Command{}, err
 	}
-	if fs.NArg() != 1 {
-		return Command{}, errors.New("expected exactly one prompt argument")
-	}
-	cmd.Prompt = fs.Arg(0)
 	return cmd, nil
 }
 
+func (fs *commandFlags) parsePrompt(args []string, cmd *Command) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("expected exactly one prompt argument")
+	}
+	if strings.TrimSpace(fs.Arg(0)) == "" {
+		return errors.New("prompt is required")
+	}
+	cmd.Prompt = fs.Arg(0)
+	return nil
+}
+
 func parseRun(args []string) (Command, error) {
-	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	cmd := Command{Name: "run", Count: 1, Concurrency: 2}
+	fs := newCommandFlags("run")
+	cmd := Command{Name: "run", Concurrency: 2}
 	generationFlags(fs, &cmd)
-	fs.Func("mask", "", func(value string) error {
+	fs.validate("mask", func(value string) error {
 		if strings.TrimSpace(value) == "" || cmd.Mask != "" {
 			return errors.New("expected one non-empty mask path")
 		}
 		cmd.Mask = value
 		return nil
 	})
-	fs.IntVar(&cmd.Count, "count", 1, "")
+	inputFlags(fs, &cmd)
 	fs.IntVar(&cmd.Concurrency, "concurrency", 2, "")
 	fs.BoolVar(&cmd.JSON, "json", false, "")
-	fs.Var((*imageFlags)(&cmd.Images), "image", "")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.parsePrompt(args, &cmd); err != nil {
 		return Command{}, err
-	}
-	if fs.NArg() != 1 {
-		return Command{}, errors.New("expected exactly one prompt argument")
 	}
 	if cmd.Mask != "" && (len(cmd.Images) != 1 || cmd.Count != 1) {
 		return Command{}, errors.New("--mask requires exactly one --image and one output")
 	}
-	cmd.Prompt = fs.Arg(0)
 	return cmd, nil
 }
 
 func parseJobCommand(name string, args []string) (Command, error) {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCommandFlags(name)
 	cmd := Command{Name: name}
 	fs.BoolVar(&cmd.JSON, "json", false, "")
 	if err := fs.Parse(args); err != nil {
@@ -136,8 +178,7 @@ func parseJobCommand(name string, args []string) (Command, error) {
 }
 
 func parseDoctor(args []string) (Command, error) {
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCommandFlags("doctor")
 	cmd := Command{Name: "doctor"}
 	if err := fs.Parse(args); err != nil {
 		return Command{}, err
@@ -169,11 +210,11 @@ Backend flags (run and serve):
   --size WxH           API image dimensions or auto
 
 Flags:
-  --count int          target image count
-  --concurrency int    per-job max concurrency
+  --count int          positive target image count (default 1)
+  --concurrency int    per-job max concurrency (submit defaults to server config)
   --image path         local reference image path, repeatable
   --mask path          transparent PNG matching one PNG input (sync openai/relay, one output)
   --json               output JSON instead of plain text
-  --help               show this help text
+  -h, --help, help     show this help text (use -- help for a literal prompt)
 `) + "\n"
 }
