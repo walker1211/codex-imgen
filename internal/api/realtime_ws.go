@@ -68,7 +68,12 @@ func (h *realtimeWSHandler) OnMessage(socket *gws.Conn, message *gws.Message) {
 	}
 	var req RealtimeStartRequest
 	if err := json.Unmarshal(message.Bytes(), &req); err != nil {
-		_ = h.writeRealtimeEvent(socket, RealtimeEvent{Type: "session.failed", Error: err.Error(), Retryable: false})
+		// A rejected item may appear before the request ID in the frame.
+		var header struct {
+			ClientRequestID string `json:"client_request_id"`
+		}
+		_ = json.Unmarshal(message.Bytes(), &header)
+		_ = h.writeRealtimeEvent(socket, RealtimeEvent{Type: "session.failed", ClientRequestID: header.ClientRequestID, Error: requestDecodeMessage(err), Retryable: false})
 		return
 	}
 	if req.Type != "generate.start" {
@@ -94,9 +99,19 @@ func (h *realtimeWSHandler) runSession(socket *gws.Conn, req RealtimeStartReques
 	}
 	maxConcurrency := len(req.Items)
 	ctx, cancel := context.WithCancel(context.Background())
+	ctx, finishBatch := backend.WithDeliveryBatch(ctx)
+	defer finishBatch()
 	h.setCancel(token, cancel)
 	defer cancel()
 
+	var inputs []string
+	for _, item := range req.Items {
+		inputs = append(inputs, item.Images...)
+	}
+	if err := backend.ProtectBatchInputs(ctx, h.options.Generator, inputs); err != nil {
+		_ = h.writeRealtimeEvent(socket, RealtimeEvent{Type: "session.failed", SessionID: sessionID, ClientRequestID: req.ClientRequestID, Error: "reference protection failed", Retryable: false})
+		return
+	}
 	started := RealtimeEvent{
 		Type:           "session.started",
 		SessionID:      sessionID,
@@ -146,11 +161,15 @@ func (h *realtimeWSHandler) runSession(socket *gws.Conn, req RealtimeStartReques
 			continue
 		}
 		if err := h.writeRealtimeEvent(socket, workerEvent.event); err != nil {
+			backend.PreserveDeliveries(ctx)
 			cancel()
 			for range events {
 			}
 			return
 		}
+	}
+	if ctx.Err() != nil {
+		backend.PreserveDeliveries(ctx)
 	}
 	_ = h.writeRealtimeEvent(socket, RealtimeEvent{
 		Type:      "session.completed",
@@ -164,11 +183,7 @@ func (h *realtimeWSHandler) runItem(ctx context.Context, req RealtimeStartReques
 	if !sendRealtimeWorkerEvent(ctx, events, realtimeWorkerEvent{event: RealtimeEvent{Type: "item.started", SessionID: sessionID, ItemID: item.ID, Index: itemIndex}}) {
 		return
 	}
-	count := item.Count
-	if count <= 0 {
-		count = 1
-	}
-	for index := range count {
+	for index := range item.Count {
 		generateCtx, cancel := h.itemContext(ctx, req, limits)
 		result, err := h.options.Generator.Generate(generateCtx, backend.GenerateRequest{
 			Prompt:     codex.BuildPrompt(h.options.PromptPrelude, h.options.PromptPrefix, item.Prompt),
@@ -180,7 +195,11 @@ func (h *realtimeWSHandler) runItem(ctx context.Context, req RealtimeStartReques
 			sendRealtimeWorkerEvent(ctx, events, realtimeWorkerEvent{event: RealtimeEvent{Type: "item.failed", SessionID: sessionID, ItemID: item.ID, Index: itemIndex, Error: realtimeItemFailureMessage(err), Retryable: index == 0 && backend.Retryable(err)}, complete: true})
 			return
 		}
-		if !sendRealtimeWorkerEvent(ctx, events, realtimeWorkerEvent{event: RealtimeEvent{Type: "image.completed", SessionID: sessionID, ItemID: item.ID, Index: index, Path: result.Path, URI: result.URI, MIME: mimeForPath(result.Path), Usage: result.Usage}}) {
+		contentType := result.MIME
+		if contentType == "" {
+			contentType = mimeForPath(result.Path)
+		}
+		if !sendRealtimeWorkerEvent(ctx, events, realtimeWorkerEvent{event: RealtimeEvent{Type: "image.completed", SessionID: sessionID, ItemID: item.ID, Index: index, Path: result.Path, URI: result.URI, MIME: contentType, Usage: result.Usage}}) {
 			return
 		}
 	}
@@ -281,12 +300,8 @@ func validateRealtimeRequest(req RealtimeStartRequest, limits RealtimeOptions) e
 		return fmt.Errorf("too many realtime items: %d > %d", len(req.Items), limits.MaxItemsPerSession)
 	}
 	for _, item := range req.Items {
-		count := item.Count
-		if count <= 0 {
-			count = 1
-		}
-		if count > limits.MaxCountPerItem {
-			return fmt.Errorf("realtime item %q count exceeds limit: %d > %d", item.ID, count, limits.MaxCountPerItem)
+		if item.Count < 1 || item.Count > limits.MaxCountPerItem {
+			return fmt.Errorf("realtime item count must be between 1 and %d", limits.MaxCountPerItem)
 		}
 	}
 	return nil
@@ -349,13 +364,7 @@ func handleRealtimeWebSocket(options RealtimeOptions) http.HandlerFunc {
 			return
 		}
 		handler := &realtimeWSHandler{options: options, state: state}
-		upgrader := gws.NewUpgrader(handler, &gws.ServerOption{})
-		conn, err := upgrader.Upgrade(w, r)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		go conn.ReadLoop()
+		serveWebSocket(w, r, handler)
 	}
 }
 

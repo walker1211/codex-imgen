@@ -3,28 +3,40 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 )
 
+func writeServiceError(w http.ResponseWriter, err error) {
+	status, code := http.StatusInternalServerError, "internal_error"
+	switch {
+	case errors.Is(err, ErrReferenceCapacity):
+		status, code = http.StatusTooManyRequests, "reference_capacity"
+	case errors.Is(err, ErrJobFinished):
+		status, code = http.StatusConflict, "job_finished"
+	case errors.Is(err, ErrNotFound), err.Error() == ErrNotFound.Error():
+		status, code = http.StatusNotFound, "not_found"
+	case err.Error() == "prompt is required", strings.HasPrefix(err.Error(), "image path not found"), strings.HasPrefix(err.Error(), "image path must "):
+		status, code = http.StatusBadRequest, "invalid_argument"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(Envelope{Error: &APIError{Code: code, Message: serviceErrorMessage(code)}})
+}
+
 func handleCreateJob(w http.ResponseWriter, r *http.Request, service Service) {
 	var req CreateJobRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(Envelope{OK: false, Error: &APIError{Code: "invalid_argument", Message: err.Error()}})
+		_ = json.NewEncoder(w).Encode(Envelope{OK: false, Error: &APIError{Code: "invalid_argument", Message: requestDecodeMessage(err)}})
 		return
 	}
 	result, err := service.CreateJob(req)
 	if err != nil {
-		status := http.StatusInternalServerError
-		code := "internal_error"
-		if err.Error() == "prompt is required" || strings.HasPrefix(err.Error(), "image path not found") || strings.HasPrefix(err.Error(), "image path must ") {
-			status = http.StatusBadRequest
-			code = "invalid_argument"
-		}
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(Envelope{OK: false, Error: &APIError{Code: code, Message: err.Error()}})
+		writeServiceError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -40,8 +52,7 @@ func handleListJobs(w http.ResponseWriter, r *http.Request, service Service) {
 	}
 	result, err := service.ListJobs(limit)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(Envelope{OK: false, Error: &APIError{Code: "internal_error", Message: err.Error()}})
+		writeServiceError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -56,14 +67,7 @@ func handleJobByID(w http.ResponseWriter, r *http.Request, service Service) {
 			return
 		}
 		if err := service.CancelJob(jobID); err != nil {
-			status := http.StatusInternalServerError
-			code := "internal_error"
-			if errors.Is(err, ErrNotFound) || err.Error() == ErrNotFound.Error() {
-				status = http.StatusNotFound
-				code = "not_found"
-			}
-			w.WriteHeader(status)
-			_ = json.NewEncoder(w).Encode(Envelope{OK: false, Error: &APIError{Code: code, Message: err.Error()}})
+			writeServiceError(w, err)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(Envelope{OK: true, Data: map[string]string{"job_id": jobID, "status": "cancelled"}})
@@ -75,14 +79,7 @@ func handleJobByID(w http.ResponseWriter, r *http.Request, service Service) {
 	}
 	result, err := service.GetJob(jobID)
 	if err != nil {
-		status := http.StatusInternalServerError
-		code := "internal_error"
-		if errors.Is(err, ErrNotFound) || err.Error() == ErrNotFound.Error() {
-			status = http.StatusNotFound
-			code = "not_found"
-		}
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(Envelope{OK: false, Error: &APIError{Code: code, Message: err.Error()}})
+		writeServiceError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

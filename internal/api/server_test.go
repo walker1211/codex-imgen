@@ -169,3 +169,40 @@ func TestCancelJobReturnsNotFound(t *testing.T) {
 		t.Fatalf("status = %d", resp.Code)
 	}
 }
+
+type failingJobService struct{ err error }
+
+func (s failingJobService) CreateJob(CreateJobRequest) (CreateJobResult, error) {
+	return CreateJobResult{}, s.err
+}
+func (s failingJobService) GetJob(string) (JobStatus, error)   { return JobStatus{}, s.err }
+func (s failingJobService) ListJobs(int) ([]JobSummary, error) { return nil, s.err }
+func (s failingJobService) CancelJob(string) error             { return s.err }
+
+func TestJobErrorsExposeOnlyPublicMessages(t *testing.T) {
+	private := errors.New("private detail")
+	for _, tc := range []struct {
+		method, path string
+		cause        error
+		status       int
+		code         string
+	}{
+		{"POST", "/v1/jobs", private, 500, "internal_error"},
+		{"GET", "/v1/jobs", private, 500, "internal_error"},
+		{"GET", "/v1/jobs/id", private, 500, "internal_error"},
+		{"POST", "/v1/jobs/id/cancel", private, 500, "internal_error"},
+		{"POST", "/v1/jobs", errors.New("image path not found: private"), 400, "invalid_argument"},
+		{"GET", "/v1/jobs/id", errors.Join(private, ErrNotFound), 404, "not_found"},
+		{"POST", "/v1/jobs/id/cancel", errors.Join(private, ErrJobFinished), 409, "job_finished"},
+		{"POST", "/v1/jobs", errors.Join(private, ErrReferenceCapacity), 429, "reference_capacity"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"prompt":"fixture"}`))
+		rec := httptest.NewRecorder()
+		NewServer(failingJobService{tc.cause}).ServeHTTP(rec, req)
+		var env Envelope
+		if rec.Code != tc.status || json.Unmarshal(rec.Body.Bytes(), &env) != nil || env.OK || env.Error == nil ||
+			env.Error.Code != tc.code || env.Error.Message == "" || strings.Contains(rec.Body.String(), "private") {
+			t.Errorf("%s %s: expected safe HTTP %d %s", tc.method, tc.path, tc.status, tc.code)
+		}
+	}
+}

@@ -1,7 +1,10 @@
 package api
 
 import (
+	"encoding/base64"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/lxzan/gws"
@@ -40,12 +43,53 @@ func handleWebSocket(hub *notify.WebSocketHub) http.HandlerFunc {
 			return
 		}
 		handler := &wsHandler{jobID: jobID, hub: hub}
-		upgrader := gws.NewUpgrader(handler, &gws.ServerOption{})
-		conn, err := upgrader.Upgrade(w, r)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+		serveWebSocket(w, r, handler)
+	}
+}
+
+// Validate before handing off the connection. After a successful Hijack,
+// only gws may write to the connection, including on upgrade failure.
+func serveWebSocket(w http.ResponseWriter, r *http.Request, handler gws.Event) {
+	h, ok := w.(http.Hijacker)
+	if !ok || !validWebSocketHandshake(r) {
+		http.Error(w, "WebSocket upgrade failed", http.StatusBadRequest)
+		return
+	}
+	raw, rw, err := h.Hijack()
+	if err != nil {
+		if !errors.Is(err, http.ErrHijacked) {
+			http.Error(w, "WebSocket upgrade failed", http.StatusInternalServerError)
 		}
+		return
+	}
+	conn, err := gws.NewUpgrader(handler, &gws.ServerOption{}).UpgradeFromConn(raw, rw.Reader, r)
+	if err == nil {
 		go conn.ReadLoop()
 	}
+}
+
+func validWebSocketHandshake(r *http.Request) bool {
+	h := r.Header
+	if r.Method != http.MethodGet || r.ProtoMajor != 1 || r.ProtoMinor < 1 ||
+		len(h.Values("Upgrade")) != 1 || !strings.EqualFold(h.Get("Upgrade"), "websocket") ||
+		len(h.Values("Sec-WebSocket-Version")) != 1 || h.Get("Sec-WebSocket-Version") != "13" {
+		return false
+	}
+	key := h.Get("Sec-WebSocket-Key")
+	if len(h.Values("Sec-WebSocket-Key")) != 1 || len(key) != 24 {
+		return false
+	}
+	if raw, err := base64.StdEncoding.Strict().DecodeString(key); err != nil || len(raw) != 16 {
+		return false
+	}
+	for _, value := range h.Values("Connection") {
+		for token := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "Upgrade") {
+				// gws only inspects the first Connection header.
+				h.Set("Connection", "Upgrade")
+				return true
+			}
+		}
+	}
+	return false
 }
