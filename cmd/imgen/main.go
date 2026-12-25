@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	api "github.com/walker1211/codex-imgen/internal/api"
 	"github.com/walker1211/codex-imgen/internal/backend"
@@ -63,7 +64,11 @@ func main() {
 		app.Engine = cli.LocalEngine{PreservePaidResults: cfg.Backend.Type != "built_in_codex", Generator: generator, Prefix: cfg.Backend.Prompt.Prefix, Prelude: cfg.Backend.Prompt.Prelude, MaxAttempts: cfg.Scheduler.MaxAttempts}
 	case "serve":
 		dataDir, dbPath := storagePaths(home, cfg)
-		st := mustOpenStore(dbPath)
+		st, err := store.OpenService(dbPath)
+		if err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, "service database unavailable or already in use")
+			os.Exit(1)
+		}
 		defer st.Close()
 		hub := notify.NewWebSocketHub()
 		serveGen := serveGenerator(generator, cfg)
@@ -76,13 +81,36 @@ func main() {
 			handler = localImagesHandler(handler, os.Getenv("IMGEN_SERVICE_TOKEN"))
 		}
 		server := &http.Server{Addr: cfg.Server.Listen, Handler: handler, ReadTimeout: cfg.Server.ReadTimeout, WriteTimeout: cfg.Server.WriteTimeout}
-		logutil.Printf("service starting listen=%s data_dir=%s sqlite_path=%s", cfg.Server.Listen, dataDir, dbPath)
+		logutil.Println("service starting")
 		if err := notify.ValidateEmailConfig(cfg.Email); err != nil {
 			_, _ = os.Stderr.WriteString(err.Error() + "\n")
 			os.Exit(1)
 		}
-		maintenance := scheduler.Maintenance{Store: st, Mailer: notify.NewMailer(cfg.Email), LeaseTimeout: cfg.Scheduler.TaskLeaseTimeout}
-		app.ServerRunner = cli.HTTPServerRunner{Server: server, Maintenance: cli.MaintenanceAdapter{Maintenance: maintenance}, MaintenanceInterval: cfg.Scheduler.MaintenanceInterval}
+		maintenance := scheduler.Maintenance{Store: st, Active: svc.Active, Mailer: notify.NewMailer(cfg.Email), LeaseTimeout: cfg.Scheduler.TaskLeaseTimeout}
+		app.ServerRunner = cli.HTTPServerRunner{
+			Server: server,
+			OnStart: func() error {
+				if err := st.PrepareService(ctx, cmd.AdoptLegacyJobs); err != nil {
+					if err == store.ErrLegacyJobs {
+						return err
+					}
+					return fmt.Errorf("service database preparation failed")
+				}
+				var recoveryErr error
+				if cfg.Scheduler.MaintenanceInterval <= 0 {
+					// No future sweep will close unfinished jobs.
+					recoveryErr = st.ReconcileInterruptedJobs(ctx, time.Now(), 0, svc.Active)
+				} else {
+					recoveryErr = maintenance.Reconcile(ctx)
+				}
+				if recoveryErr != nil {
+					return fmt.Errorf("service job recovery failed")
+				}
+				return nil
+			},
+			Maintenance:         cli.MaintenanceAdapter{Maintenance: maintenance},
+			MaintenanceInterval: cfg.Scheduler.MaintenanceInterval,
+		}
 	case "submit", "status", "get", "list", "cancel":
 		dataDir, _ := storagePaths(home, cfg)
 		token := os.Getenv("IMGEN_SERVICE_TOKEN")
@@ -223,13 +251,4 @@ func imageInputDir(dataDir string, cfg config.Config) string {
 		return cfg.Storage.ImageInputDir
 	}
 	return filepath.Join(dataDir, "input_images")
-}
-
-func mustOpenStore(dbPath string) *store.Store {
-	_ = os.MkdirAll(filepath.Dir(dbPath), 0o755)
-	st, err := store.Open(dbPath)
-	if err != nil {
-		panic(fmt.Sprintf("open store: %v", err))
-	}
-	return st
 }

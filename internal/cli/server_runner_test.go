@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"errors"
+	"net"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -25,5 +28,30 @@ func TestHTTPServerRunnerStartsMaintenanceLoop(t *testing.T) {
 	case <-stub.called:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected maintenance runner to be called")
+	}
+}
+
+func TestStartupRecoveryRequiresSuccessfulBind(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("local test listener unavailable")
+	}
+	defer ln.Close()
+	called := false
+	startupErr := errors.New("startup failed")
+	runner := HTTPServerRunner{Server: &http.Server{Addr: ln.Addr().String()}, OnStart: func() error { called = true; return startupErr }}
+	if err := runner.Run(); err == nil || called {
+		t.Fatal("failed launch ran reconciliation")
+	}
+	runner.Server.Addr = "127.0.0.1:0"
+	if err := runner.Run(); !errors.Is(err, startupErr) || !called {
+		t.Fatal("startup skipped recovery failure")
+	}
+}
+
+func TestBindErrorNeverExposesTarget(t *testing.T) {
+	r := HTTPServerRunner{Server: &http.Server{Addr: "invalid-private-target"}}
+	if err := r.Run(); err == nil || err.Error() != "service listener unavailable" {
+		t.Fatal("unsafe listener failure")
 	}
 }

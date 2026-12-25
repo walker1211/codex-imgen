@@ -61,19 +61,20 @@ func inputFlags(fs *commandFlags, cmd *Command) {
 var ErrHelp = flag.ErrHelp
 
 type Command struct {
-	Backend      string
-	ImageModel   string
-	Quality      string
-	Size         string
-	Name         string
-	Prompt       string
-	Images       []string
-	Mask         string
-	Count        int
-	Concurrency  int
-	JobID        string
-	DoctorTarget string
-	JSON         bool
+	Backend         string
+	ImageModel      string
+	Quality         string
+	Size            string
+	Name            string
+	Prompt          string
+	Images          []string
+	Mask            string
+	Count           int
+	Concurrency     int
+	JobID           string
+	DoctorTarget    string
+	AdoptLegacyJobs bool
+	JSON            bool
 }
 
 func ParseCommand(args []string) (Command, error) {
@@ -107,6 +108,7 @@ func parseServe(args []string) (Command, error) {
 	fs := newCommandFlags("serve")
 	var cmd Command
 	cmd.Name = "serve"
+	fs.BoolVar(&cmd.AdoptLegacyJobs, "adopt-legacy-jobs", false, "")
 	generationFlags(fs, &cmd)
 	if err := fs.Parse(args); err != nil {
 		return Command{}, err
@@ -196,7 +198,7 @@ func parseDoctor(args []string) (Command, error) {
 func UsageText() string {
 	return strings.TrimSpace(`Usage: imgen [flags] "prompt"
        imgen submit [flags] "prompt"
-       imgen serve [backend flags]
+       imgen serve [backend flags] [--adopt-legacy-jobs]
        imgen status <job-id>
        imgen get <job-id>
        imgen list
@@ -210,6 +212,7 @@ Backend flags (run and serve):
   --size WxH           API image dimensions or auto
 
 Flags:
+  --adopt-legacy-jobs  serve only, once after stopping an older unlocked service
   --count int          positive target image count (default 1)
   --concurrency int    per-job max concurrency (submit defaults to server config)
   --image path         local reference image path, repeatable

@@ -108,6 +108,20 @@ func TestMaskOnlyForOneSynchronousEdit(t *testing.T) {
 	}
 }
 
+func TestLegacyAdoptionRequiresExplicitServeFlag(t *testing.T) {
+	plain, err := ParseCommand([]string{"serve"})
+	if err != nil || plain.AdoptLegacyJobs {
+		t.Fatal("legacy adoption enabled by default")
+	}
+	upgrade, err := ParseCommand([]string{"serve", "--adopt-legacy-jobs"})
+	if err != nil || !upgrade.AdoptLegacyJobs {
+		t.Fatal("missing explicit adoption")
+	}
+	if _, err := ParseCommand([]string{"--adopt-legacy-jobs", "test"}); err == nil {
+		t.Fatal("adoption accepted outside serve")
+	}
+}
+
 func TestCommandFlagErrorsHideArgumentValues(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
@@ -117,6 +131,7 @@ func TestCommandFlagErrorsHideArgumentValues(t *testing.T) {
 		{[]string{"submit", "--count=private-value", "test"}, "--count must be positive"},
 		{[]string{"--image=", "test"}, "expected a non-empty image path"},
 		{[]string{"--mask=one", "--mask=private-value", "test"}, "expected one non-empty mask path"},
+		{[]string{"serve", "--adopt-legacy-jobs=private-value"}, "invalid command flags"},
 		{[]string{"submit", "--concurrency=private-value", "test"}, "invalid command flags"},
 		{[]string{"get", "--json=private-value", "job"}, "invalid command flags"},
 		{[]string{"doctor", "--private-flag"}, "invalid command flags"},

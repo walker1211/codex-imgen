@@ -10,8 +10,7 @@ import (
 )
 
 type MaintenanceStore interface {
-	MarkExpiredRunningTasks(context.Context, time.Time, time.Duration) error
-	FinalizeJobsFromImages(context.Context) error
+	ReconcileInterruptedJobs(context.Context, time.Time, time.Duration, func(string) bool) error
 	ListJobs(context.Context, int) ([]store.Job, error)
 	GetJob(context.Context, string) (store.Job, []store.JobImage, error)
 	UpdateJobNotification(context.Context, string, string) error
@@ -19,12 +18,13 @@ type MaintenanceStore interface {
 
 type Maintenance struct {
 	Store        MaintenanceStore
+	Active       func(string) bool
 	Now          func() time.Time
 	Mailer       notify.Mailer
 	LeaseTimeout time.Duration
 }
 
-func (m Maintenance) RunOnce(ctx context.Context) error {
+func (m Maintenance) Reconcile(ctx context.Context) error {
 	now := time.Now()
 	if m.Now != nil {
 		now = m.Now()
@@ -34,15 +34,14 @@ func (m Maintenance) RunOnce(ctx context.Context) error {
 		leaseTimeout = 30 * time.Minute
 	}
 	logutil.Printf("maintenance started lease_timeout=%s", leaseTimeout)
-	if err := m.Store.MarkExpiredRunningTasks(ctx, now, leaseTimeout); err != nil {
-		logutil.Errorf("maintenance failed stage=mark_expired error_len=%d", len(err.Error()))
+	return m.Store.ReconcileInterruptedJobs(ctx, now, leaseTimeout, m.Active)
+}
+
+func (m Maintenance) RunOnce(ctx context.Context) error {
+	if err := m.Reconcile(ctx); err != nil {
+		logutil.Errorf("maintenance failed stage=reconcile error_len=%d", len(err.Error()))
 		return err
 	}
-	if err := m.Store.FinalizeJobsFromImages(ctx); err != nil {
-		logutil.Errorf("maintenance failed stage=finalize_jobs error_len=%d", len(err.Error()))
-		return err
-	}
-	logutil.Println("maintenance finalized jobs from images")
 	jobs, err := m.Store.ListJobs(ctx, 100)
 	if err != nil {
 		logutil.Errorf("maintenance failed stage=list_jobs error_len=%d", len(err.Error()))

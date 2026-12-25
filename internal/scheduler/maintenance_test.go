@@ -33,10 +33,10 @@ func TestMaintenanceMarksExpiredRunningTaskFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJob returned error: %v", err)
 	}
-	if gotImages[0].Status != "queued" {
+	if gotImages[0].Status != "failed" {
 		t.Fatalf("image status = %q", gotImages[0].Status)
 	}
-	if gotJob.Status != "running" {
+	if gotJob.Status != "failed" {
 		t.Fatalf("job status = %q", gotJob.Status)
 	}
 }
