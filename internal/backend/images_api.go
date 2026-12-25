@@ -46,6 +46,49 @@ type ImagesAPI struct {
 	client              *http.Client
 }
 
+// Validate every occurrence at both levels, even if a later duplicate
+// claims success. Some compatible endpoints omit status and error.
+type responseState struct {
+	Status responseStatus `json:"status"`
+	Error  responseError  `json:"error"`
+}
+
+type responseStatus struct{}
+type responseError struct{}
+
+type responseUsage struct {
+	seen  bool
+	value *result.ImageUsage
+}
+
+func (u *responseUsage) UnmarshalJSON(raw []byte) error {
+	if u.seen {
+		u.value = nil // conflicting accounting must never overwrite a missing receipt
+		return nil
+	}
+	u.seen = true
+	u.value = result.ParseImageUsage(raw)
+	return nil
+}
+
+func (*responseStatus) UnmarshalJSON(raw []byte) error {
+	var value string
+	if json.Unmarshal(raw, &value) == nil {
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "completed", "succeeded", "success", "ok", "done":
+			return nil
+		}
+	}
+	return ErrImagesAPI
+}
+
+func (*responseError) UnmarshalJSON(raw []byte) error {
+	if string(raw) == "null" {
+		return nil
+	}
+	return ErrImagesAPI
+}
+
 func NewImagesAPI(base, key string, options config.ImageOptions, outputDir, inputDir string, timeout time.Duration) (*ImagesAPI, error) {
 	u, err := url.Parse(strings.TrimSpace(base))
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" ||
@@ -127,13 +170,14 @@ func (g *ImagesAPI) Generate(ctx context.Context, req GenerateRequest) (Generate
 		return GenerateResult{}, transportError(ctx, err)
 	}
 	var response struct {
+		responseState
 		Data []struct {
+			responseState
 			B64 string `json:"b64_json"`
 		} `json:"data"`
-		Usage *result.ImageUsage `json:"usage"`
-		Error json.RawMessage    `json:"error"`
+		Usage responseUsage `json:"usage"`
 	}
-	if len(data) > maxResponseBytes || json.Unmarshal(data, &response) != nil || len(response.Data) != 1 || (len(response.Error) > 0 && string(response.Error) != "null") {
+	if len(data) > maxResponseBytes || json.Unmarshal(data, &response) != nil || len(response.Data) != 1 {
 		return GenerateResult{}, fmt.Errorf("%w: invalid image response", ErrImagesAPI)
 	}
 	raw, err := base64.StdEncoding.DecodeString(response.Data[0].B64)
@@ -151,7 +195,7 @@ func (g *ImagesAPI) Generate(ctx context.Context, req GenerateRequest) (Generate
 	if err != nil {
 		return GenerateResult{}, fmt.Errorf("%w: cannot save image", ErrImagesAPI)
 	}
-	return GenerateResult{Path: path, URI: (&url.URL{Scheme: "file", Path: path}).String(), Usage: response.Usage}, nil
+	return GenerateResult{Path: path, URI: (&url.URL{Scheme: "file", Path: path}).String(), Usage: response.Usage.value}, nil
 }
 
 func transportError(ctx context.Context, err error) error {

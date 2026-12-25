@@ -618,10 +618,7 @@ func (s *Service) GetJob(jobID string) (api.JobStatus, error) {
 			item.Path, item.URI = image.Path, image.URI
 		}
 		if image.UsageJSON != "" && image.Status == "done" {
-			var usage result.ImageUsage
-			if json.Unmarshal([]byte(image.UsageJSON), &usage) == nil {
-				item.Usage = &usage
-			}
+			item.Usage = result.ParseImageUsage([]byte(image.UsageJSON))
 		}
 		status.Images = append(status.Images, item)
 		if image.Status == "done" {
