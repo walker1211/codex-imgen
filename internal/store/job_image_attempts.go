@@ -7,7 +7,8 @@ import (
 )
 
 func (s *Store) StartImageAttempt(ctx context.Context, jobID string, imageIndex int, attempt int, startedAt time.Time) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO job_image_attempts (job_id, image_index, attempt, status, started_at) VALUES (?, ?, ?, 'running', ?)
+	result, err := s.db.ExecContext(ctx, `INSERT INTO job_image_attempts (job_id, image_index, attempt, status, started_at) SELECT ?, ?, ?, 'running', ?
+        WHERE NOT EXISTS (SELECT 1 FROM job_images WHERE job_id=? AND image_index=? AND status!='running')
 		ON CONFLICT(job_id, image_index, attempt) DO UPDATE SET
 			status = 'running',
 			started_at = excluded.started_at,
@@ -17,8 +18,8 @@ func (s *Store) StartImageAttempt(ctx context.Context, jobID string, imageIndex 
 			uri = '',
 			last_error = '',
 			stdout_tail = '',
-			stderr_tail = ''`, jobID, imageIndex, attempt, startedAt.Unix())
-	return err
+			stderr_tail = ''`, jobID, imageIndex, attempt, startedAt.Unix(), jobID, imageIndex)
+	return requireTransition(result, err)
 }
 
 func (s *Store) FinishImageAttempt(ctx context.Context, jobID string, imageIndex int, attempt int, status string, finishedAt time.Time, path string, uri string, lastError string, stdoutTail string, stderrTail string) error {
@@ -39,7 +40,7 @@ func (s *Store) FinishImageAttempt(ctx context.Context, jobID string, imageIndex
 	if durationMS < 0 {
 		durationMS = 0
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE job_image_attempts SET status = ?, finished_at = ?, duration_ms = ?, path = ?, uri = ?, last_error = ?, stdout_tail = ?, stderr_tail = ? WHERE job_id = ? AND image_index = ? AND attempt = ?`, status, finishedAt.Unix(), durationMS, path, uri, lastError, stdoutTail, stderrTail, jobID, imageIndex, attempt)
+	result, err := tx.ExecContext(ctx, `UPDATE job_image_attempts SET status = ?, finished_at = ?, duration_ms = ?, path = ?, uri = ?, last_error = ?, stdout_tail = ?, stderr_tail = ? WHERE job_id = ? AND image_index = ? AND attempt = ? AND status='running'`, status, finishedAt.Unix(), durationMS, path, uri, lastError, stdoutTail, stderrTail, jobID, imageIndex, attempt)
 	if err != nil {
 		return err
 	}
@@ -49,6 +50,14 @@ func (s *Store) FinishImageAttempt(ctx context.Context, jobID string, imageIndex
 	}
 	if rowsAffected != 1 {
 		return ErrNotFound
+	}
+	// Commit the successful attempt and its visible output together. A
+	// concurrent cancellation either preserves both or wins before either.
+	if status == "done" {
+		if _, err := tx.ExecContext(ctx, `UPDATE job_images SET status='done',path=?,uri=?
+            WHERE job_id=? AND image_index=? AND status='running'`, path, uri, jobID, imageIndex); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
