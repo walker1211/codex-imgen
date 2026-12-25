@@ -238,16 +238,6 @@ func (s *Store) UpdateImageStatus(ctx context.Context, jobID string, imageIndex 
 	return requireTransition(s.db.ExecContext(ctx, `UPDATE job_images SET status = ? WHERE job_id = ? AND image_index = ? AND status IN ('queued','running')`, status, jobID, imageIndex))
 }
 
-func (s *Store) UpdateImageResult(ctx context.Context, jobID string, imageIndex int, status string, path string, uri string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE job_images SET status = ?, path = ?, uri = ? WHERE job_id = ? AND image_index = ?`, status, path, uri, jobID, imageIndex)
-	return err
-}
-
-func (s *Store) CancelOutstandingImages(ctx context.Context, jobID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE job_images SET status = 'cancelled' WHERE job_id = ? AND status != 'done'`, jobID)
-	return err
-}
-
 func (s *Store) UpdateJobNotification(ctx context.Context, jobID string, status string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET notification_status = ? WHERE job_id = ?`, status, jobID)
 	return err

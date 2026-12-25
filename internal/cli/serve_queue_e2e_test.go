@@ -100,6 +100,23 @@ func TestServeSubmitAndRealtimeShareGenerationQueue(t *testing.T) {
 	if created.JobID == "" {
 		t.Fatal("expected job id")
 	}
+	releaseSubmit := sync.OnceFunc(func() { fake.release("submit") })
+	defer func() {
+		// The realtime session can finish before submit has committed its result.
+		releaseSubmit()
+		deadline := time.Now().Add(2 * time.Second)
+		for svc.Active(created.JobID) {
+			if time.Now().After(deadline) {
+				t.Error("timed out waiting for submit worker to exit")
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		job, err := svc.GetJob(created.JobID)
+		if err != nil || job.Status != "completed" || job.Completed != 1 {
+			t.Errorf("submit status = %q, completed = %d, err = %v", job.Status, job.Completed, err)
+		}
+	}()
 	assertServeQueueGeneratorStarted(t, fake.started, "submit")
 
 	realtimeHandler := &serveQueueRealtimeClientHandler{messages: make(chan api.RealtimeEvent, 8)}
@@ -119,7 +136,7 @@ func TestServeSubmitAndRealtimeShareGenerationQueue(t *testing.T) {
 	assertServeQueueRealtimeEventType(t, readServeQueueRealtimeEvent(t, realtimeHandler.messages), "item.started")
 	assertServeQueueNoGeneratorStart(t, fake.started)
 
-	fake.release("submit")
+	releaseSubmit()
 	assertServeQueueGeneratorStarted(t, fake.started, "realtime")
 	fake.release("realtime")
 	assertServeQueueRealtimeEventType(t, readServeQueueRealtimeEvent(t, realtimeHandler.messages), "image.completed")

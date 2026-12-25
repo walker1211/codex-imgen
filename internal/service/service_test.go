@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -54,7 +55,8 @@ type attemptFinishFailStore struct {
 }
 
 func (s attemptFinishFailStore) FinishImageAttempt(ctx context.Context, jobID string, imageIndex int, attempt int, status string, finishedAt time.Time, path string, uri string, lastError string, rawOutput string, finalMessage string) error {
-	return errors.New("attempt finish failed")
+	// Model a permanently missing attempt. Transient writes must be retried.
+	return store.ErrNotFound
 }
 
 func waitForJobStatus(t *testing.T, svc *Service, jobID string, status string) {
@@ -339,7 +341,7 @@ func TestServiceFinishFailedImageAttemptRecordsAttemptWithoutFailingImage(t *tes
 
 	pub := &capturePublisher{}
 	svc := Service{Store: s, Publisher: pub}
-	if !svc.finishFailedImageAttempt(jobID, 1, 1, time.Unix(101, 0), "failed error") {
+	if !svc.finishFailedImageAttempt(ctx, jobID, 1, 1, time.Unix(101, 0), "failed error") {
 		t.Fatal("finishFailedImageAttempt returned false")
 	}
 
@@ -379,7 +381,7 @@ func TestServiceFinishFailedImageAttemptFailsImageWhenAttemptWriteFails(t *testi
 
 	pub := &capturePublisher{}
 	svc := Service{Store: attemptFinishFailStore{Store: s}, Publisher: pub}
-	if svc.finishFailedImageAttempt(jobID, 1, 1, time.Unix(101, 0), "failed error") {
+	if svc.finishFailedImageAttempt(ctx, jobID, 1, 1, time.Unix(101, 0), "failed error") {
 		t.Fatal("finishFailedImageAttempt returned true")
 	}
 
@@ -623,7 +625,7 @@ func TestServiceRecordsCancelledAttemptAfterGenerateReturnsSuccess(t *testing.T)
 	requireJobOrImageCancelled(t, &svc, created.JobID)
 }
 
-func TestServiceRecordsCancelledAttemptDuringRetryDelay(t *testing.T) {
+func TestServiceCancellationDuringRetryDelayDoesNotInventAttempt(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "imgen.db")
 	s, err := store.Open(dbPath)
 	if err != nil {
@@ -651,18 +653,16 @@ func TestServiceRecordsCancelledAttemptDuringRetryDelay(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("first attempt did not fail in time")
 	}
-	if err := svc.CancelJob(created.JobID); err != nil {
-		t.Fatalf("CancelJob returned error: %v", err)
-	}
-
-	attempts := waitForImageAttempts(t, s, created.JobID, func(attempts []store.JobImageAttempt) bool {
-		return len(attempts) == 2 && attempts[1].Status == "cancelled"
+	waitForImageAttempts(t, s, created.JobID, func(attempts []store.JobImageAttempt) bool {
+		return len(attempts) == 1 && attempts[0].Status == "failed"
 	})
-	if attempts[0].Attempt != 1 || attempts[0].Status != "failed" || !strings.Contains(attempts[0].LastError, "first attempt failed") {
-		t.Fatalf("attempt 1 = %+v", attempts[0])
+	if err := svc.CancelJob(created.JobID); err != nil {
+		t.Fatal(err)
 	}
-	if attempts[1].Attempt != 2 || attempts[1].Path != "" || attempts[1].URI != "" {
-		t.Fatalf("attempt 2 = %+v", attempts[1])
+	waitForInactiveJob(t, &svc, created.JobID)
+	attempts, err := s.ListImageAttempts(t.Context(), created.JobID)
+	if err != nil || len(attempts) != 1 || attempts[0].Status != "failed" || !strings.Contains(attempts[0].LastError, "first attempt failed") {
+		t.Fatal("cancellation changed the previous attempt or created another")
 	}
 	requireJobOrImageCancelled(t, &svc, created.JobID)
 }
@@ -779,35 +779,101 @@ func TestServiceRunsQueuedJobToCompletion(t *testing.T) {
 	t.Fatal("job did not complete in time")
 }
 
-func TestServiceQueuesAllJobImagesToInjectedGenerator(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "imgen.db")
-	s, err := store.Open(dbPath)
+func waitForInactiveJob(t *testing.T, svc *Service, id string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for svc.Active(id) {
+		if time.Now().After(deadline) {
+			t.Fatal("workers did not exit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestServiceRespectsJobLimitBeforeGlobalQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		requested, limit, want int
+	}{
+		{"explicit", 1, 1, 1}, {"default", 0, 4, 1}, {"clamped", 4, 1, 1}, {"parallel", 2, 4, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := store.Open(filepath.Join(t.TempDir(), "queue.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			fake := newBlockingServiceQueueTestGenerator(4)
+			svc := Service{Store: db, Generator: backend.NewQueuedGenerator(fake, 10), MaxAttempts: 1, DefaultJobConcurrency: 1, MaxJobConcurrency: tc.limit}
+			created, err := svc.CreateJob(api.CreateJobRequest{Prompt: "draw", Count: 4, Concurrency: tc.requested})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { close(fake.release); waitForInactiveJob(t, &svc, created.JobID) }()
+			for range tc.want {
+				waitForServiceQueueTestEntry(t, fake.entered)
+			}
+			select {
+			case <-fake.entered:
+				t.Fatal("exceeded per-job concurrency")
+			case <-time.After(50 * time.Millisecond):
+			}
+			job, images, err := db.GetJob(t.Context(), created.JobID)
+			if err != nil || job.EffectiveConcurrency != tc.want {
+				t.Fatal("wrong job limit")
+			}
+			for i, img := range images {
+				if i >= tc.want && (img.Status != "queued" || !img.StartedAt.IsZero()) {
+					t.Fatal("waiting image started too soon")
+				}
+			}
+			for range 4 {
+				select {
+				case fake.release <- struct{}{}:
+				case <-time.After(time.Second):
+					t.Fatal("missing work")
+				}
+			}
+			waitForJobStatus(t, &svc, created.JobID, "completed")
+		})
+	}
+}
+
+func TestCancelQueuedWorkersPreservesFinishedImages(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "queue.db"))
 	if err != nil {
-		t.Fatalf("Open returned error: %v", err)
+		t.Fatal(err)
 	}
-	defer s.Close()
-
-	fake := newBlockingServiceQueueTestGenerator(2)
-	svc := Service{
-		Store:                 s,
-		Generator:             backend.NewQueuedGenerator(fake, 10),
-		PromptPrefix:          "$imagegen",
-		RetryDelays:           []time.Duration{time.Millisecond},
-		MaxAttempts:           1,
-		DefaultJobConcurrency: 1,
-		MaxJobConcurrency:     1,
-		MaxCountPerJob:        2,
-	}
-	created, err := svc.CreateJob(api.CreateJobRequest{Prompt: "draw a dragon", Count: 2, Concurrency: 1})
+	defer db.Close()
+	fake := newBlockingServiceQueueTestGenerator(4)
+	pub := &capturePublisher{}
+	svc := Service{Store: db, Generator: fake, Publisher: pub}
+	created, err := svc.CreateJob(api.CreateJobRequest{Prompt: "draw", Count: 4, Concurrency: 1})
 	if err != nil {
-		t.Fatalf("CreateJob returned error: %v", err)
+		t.Fatal(err)
 	}
-
+	id := created.JobID
 	waitForServiceQueueTestEntry(t, fake.entered)
+	fake.release <- struct{}{}
 	waitForServiceQueueTestEntry(t, fake.entered)
-
-	close(fake.release)
-	waitForJobStatus(t, &svc, created.JobID, "completed")
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if err := svc.CancelJob(id); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	waitForInactiveJob(t, &svc, id)
+	got, err := svc.GetJob(id)
+	if err != nil || got.Status != "cancelled" || got.Completed != 1 || got.Failed != 3 || got.Images[0].Path == "" || len(fake.entered) != 0 || countEvents(pub.Events(), "job.cancelled") != 1 {
+		t.Fatal("inconsistent cancellation")
+	}
+	attempts, err := db.ListImageAttempts(t.Context(), id)
+	if err != nil || len(attempts) != 2 || attempts[1].Status != "cancelled" {
+		t.Fatal("unexpected attempts")
+	}
 }
 
 type blockingServiceQueueTestGenerator struct {
@@ -871,8 +937,10 @@ func TestServiceCreateJobStoresInputDirImagePaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJob returned error: %v", err)
 	}
-	if job.ImagesJSON == "[]" || !strings.Contains(job.ImagesJSON, img) {
-		t.Fatalf("images_json = %q", job.ImagesJSON)
+	want, err := filepath.EvalSymlinks(img)
+	var paths []string
+	if err != nil || json.Unmarshal([]byte(job.ImagesJSON), &paths) != nil || len(paths) != 1 || paths[0] != want {
+		t.Fatal("missing physical input path in job")
 	}
 }
 
@@ -942,8 +1010,9 @@ func TestServiceRunJobPassesImagesToGenerator(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if len(gen.images) == 0 || len(gen.images[0]) != 1 || gen.images[0][0] != img {
-		t.Fatalf("images = %v", gen.images)
+	want, err := filepath.EvalSymlinks(img)
+	if err != nil || len(gen.images) != 1 || len(gen.images[0]) != 1 || gen.images[0][0] != want {
+		t.Fatal("generator did not receive the physical input path")
 	}
 }
 
@@ -969,4 +1038,114 @@ func TestJobDoesNotReplayTimeout(t *testing.T) {
 	if err != nil || len(attempts) != 1 || attempts[0].Status != "failed" {
 		t.Fatalf("attempts=%d, err=%v", len(attempts), err)
 	}
+}
+
+// Pause immediately after SQLite commits, before the service can signal the worker.
+type pausedCancelStore struct {
+	*store.Store
+	committed, resume chan struct{}
+}
+
+func (s pausedCancelStore) CancelJob(ctx context.Context, id string) error {
+	err := s.Store.CancelJob(ctx, id)
+	if err == nil {
+		close(s.committed)
+		<-s.resume
+	}
+	return err
+}
+
+func TestRepeatedCancelWhileLeavingSharedQueue(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	st := pausedCancelStore{db, make(chan struct{}), make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(st.resume) })
+	defer resume()
+	gen := newBlockingServiceQueueTestGenerator(3)
+	queue := backend.NewQueuedGenerator(gen, 1)
+	svc := &Service{Store: st, Generator: queue, MaxAttempts: 1}
+	holder := make(chan struct{})
+	go func() { defer close(holder); queue.Generate(t.Context(), backend.GenerateRequest{JobID: "holder"}) }()
+	waitForServiceQueueTestEntry(t, gen.entered)
+	job, err := svc.CreateJob(api.CreateJobRequest{Prompt: "target", Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForImageAttempts(t, db, job.JobID, func(a []store.JobImageAttempt) bool { return len(a) == 1 && a[0].Status == "running" })
+	cancelled := make(chan error, 2)
+	go func() { cancelled <- svc.CancelJob(job.JobID) }()
+	select {
+	case <-st.committed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not commit")
+	}
+	go func() { cancelled <- svc.CancelJob(job.JobID) }()
+	close(gen.release)
+	<-holder
+	select {
+	case <-gen.entered:
+		t.Error("queued request started after cancellation committed")
+	case <-cancelled:
+		t.Fatal("cancel returned before worker signal")
+	case <-time.After(50 * time.Millisecond):
+	}
+	resume()
+	for range 2 {
+		select {
+		case err := <-cancelled:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("cancel blocked")
+		}
+	}
+	waitForInactiveJob(t, svc, job.JobID)
+	if len(gen.entered) != 0 {
+		t.Fatal("cancelled request reached backend")
+	}
+}
+
+func TestFailedAttemptWriteClosesChildBeforeRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "jobs.db")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := &fakeGenerator{}
+	svc := &Service{Store: attemptFinishFailStore{Store: db}, Generator: gen, MaxAttempts: 3}
+	job, err := svc.CreateJob(api.CreateJobRequest{Prompt: "target", Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForInactiveJob(t, svc, job.JobID)
+	check := func() {
+		j, _, err := db.GetJob(t.Context(), job.JobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at, err := db.ListImageAttempts(t.Context(), job.JobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j.Status != "failed" || len(at) != 1 || at[0].Status != "failed" || at[0].FinishedAt.IsZero() || gen.calls != 1 {
+			t.Fatal("unfinished or replayed attempt")
+		}
+	}
+	check()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.ReconcileInterruptedJobs(t.Context(), time.Now().Add(time.Hour), time.Minute, nil); err != nil {
+		t.Fatal(err)
+	}
+	check()
 }
