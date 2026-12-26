@@ -247,6 +247,7 @@ func (g *ImagesAPI) body(ctx context.Context, req GenerateRequest) ([]byte, stri
 		if err != nil {
 			return nil, "", err
 		}
+		ext := ".png"
 		if req.Mask != "" {
 			img := files.DecodePNG(data)
 			if img == nil {
@@ -263,22 +264,12 @@ func (g *ImagesAPI) body(ctx context.Context, req GenerateRequest) ([]byte, stri
 					return nil, "", fmt.Errorf("%w: mask needs a fully transparent edit region", ErrImagesAPI)
 				}
 			}
-		}
-		media := http.DetectContentType(data)
-		var ext string
-		switch media {
-		case "image/png":
-			ext = "png"
-		case "image/jpeg":
-			ext = "jpg"
-		case "image/webp":
-			ext = "webp"
-		default:
-			return nil, "", fmt.Errorf("%w: expected PNG, JPEG or WebP input", ErrImagesAPI)
+		} else if ext = files.ImageExtension(data); ext == "" {
+			return nil, "", fmt.Errorf("%w: expected a valid PNG, JPEG or static WebP within the pixel limit", ErrImagesAPI)
 		}
 		header := make(textproto.MIMEHeader)
-		header.Set("Content-Type", media)
-		header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="input-%d.%s"`, name, i+1, ext))
+		header.Set("Content-Type", http.DetectContentType(data))
+		header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="input-%d%s"`, name, i+1, ext))
 		part, err := w.CreatePart(header)
 		if err != nil {
 			return nil, "", fmt.Errorf("%w: cannot encode image", ErrImagesAPI)
