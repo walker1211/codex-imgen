@@ -79,3 +79,38 @@ func TestImagesAPIOutcomeBeforeAccounting(t *testing.T) {
 		})
 	}
 }
+
+func TestImagesAPIRejectsDuplicateImageFields(t *testing.T) {
+	field := `"b64_json":"` + base64.StdEncoding.EncodeToString(samplePNG(t)) + `"`
+	data := `"data":[{` + field + `}]`
+	for name, fields := range map[string]string{
+		"empty object":      data + `,"data":[{}]`,
+		"null element":      data + `,"data":[null]`,
+		"case alias":        data + `,"DATA":[null]`,
+		"same image":        data + "," + data,
+		"null first":        `"data":null,` + data,
+		"null payload":      `"data":[{` + field + `,"b64_json":null}]`,
+		"payload alias":     `"data":[{"B64_JSON":null,` + field + `}]`,
+		"multiple payloads": `"data":[{"b64_json":"private",` + field + `}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				_, _ = io.WriteString(w, `{"usage":{"total_tokens":9},`+fields+`}`)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			g, err := NewImagesAPI(srv.URL, "fixture", config.ImageOptions{Model: "test"}, dir, "", 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := g.Generate(t.Context(), GenerateRequest{Prompt: "fixture"})
+			entries, listErr := os.ReadDir(dir)
+			if !errors.Is(err, ErrImagesAPI) || Retryable(err) || strings.Contains(err.Error(), "private") ||
+				got != (GenerateResult{}) || calls.Load() != 1 || listErr != nil || len(entries) != 0 {
+				t.Fatal("ambiguous image accepted, retried or leaked")
+			}
+		})
+	}
+}

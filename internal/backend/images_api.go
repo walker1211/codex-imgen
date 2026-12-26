@@ -56,6 +56,26 @@ type responseState struct {
 type responseStatus struct{}
 type responseError struct{}
 
+// encoding/json can reuse an earlier slice element or ignore a later null.
+// A duplicate data or b64_json makes the image itself ambiguous.
+type imageField[T any] struct {
+	seen  bool
+	value T
+}
+
+func (f *imageField[T]) UnmarshalJSON(raw []byte) error {
+	if f.seen {
+		return ErrImagesAPI
+	}
+	f.seen = true
+	return json.Unmarshal(raw, &f.value)
+}
+
+type responseImage struct {
+	responseState
+	B64 imageField[string] `json:"b64_json"`
+}
+
 type responseUsage struct {
 	seen  bool
 	value *result.ImageUsage
@@ -171,16 +191,13 @@ func (g *ImagesAPI) Generate(ctx context.Context, req GenerateRequest) (Generate
 	}
 	var response struct {
 		responseState
-		Data []struct {
-			responseState
-			B64 string `json:"b64_json"`
-		} `json:"data"`
-		Usage responseUsage `json:"usage"`
+		Data  imageField[[]responseImage] `json:"data"`
+		Usage responseUsage               `json:"usage"`
 	}
-	if len(data) > maxResponseBytes || json.Unmarshal(data, &response) != nil || len(response.Data) != 1 {
+	if len(data) > maxResponseBytes || json.Unmarshal(data, &response) != nil || len(response.Data.value) != 1 {
 		return GenerateResult{}, fmt.Errorf("%w: invalid image response", ErrImagesAPI)
 	}
-	raw, err := base64.StdEncoding.DecodeString(response.Data[0].B64)
+	raw, err := base64.StdEncoding.DecodeString(response.Data.value[0].B64.value)
 	if err != nil {
 		return GenerateResult{}, fmt.Errorf("%w: invalid base64 image", ErrImagesAPI)
 	}
