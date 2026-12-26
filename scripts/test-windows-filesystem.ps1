@@ -11,6 +11,20 @@ $required = @(
     'TestCloseOrdersProcessLaunchBeforeOwnerRelease'
     'TestWindowsReferenceLocksAcrossDirectories'
     'TestWindowsCleanupGuardsVerifiedHandle'
+    'TestWindowsLocalFileURI'
+    'TestWindowsCodexDriveCase'
+    'TestWindowsThreadAliases'
+    'TestFileURIDriveEncoding'
+    'TestFileURIRoundTrip'
+    'TestFileURIRejectsUnsafePaths'
+    'TestCodexFileURI/saved_and_thread'
+    'TestCodexFileURI/thread_only'
+    'TestCodexFileURI/recovery'
+    'TestCodexFileURI/wrong_thread'
+    'TestCodexFileURI/wrong_file'
+    'TestImagesAPIRequestedFormatDiffers/png'
+    'TestImagesAPIRequestedFormatDiffers/jpeg'
+    'TestImagesAPIRequestedFormatDiffers/webp'
     'TestCleanupOnlyVerifiedFile'
     'TestCleanupCannotDeleteReplacementForEmptyDirectory'
     'TestCleanupDirectoryIdentitySurvivesNameReuse'
@@ -55,7 +69,7 @@ $runs = 3
 $names = $required -replace '/.*$', '' | Sort-Object -Unique
 $pattern = '^(' + ($names -join '|') + ')$'
 $passed = @{}
-go test -json -count $runs -timeout 3m -run $pattern ./internal/store ./internal/files ./internal/backend ./internal/cli |
+go test -json -count $runs -timeout 3m -run $pattern ./internal/store ./internal/files ./internal/parser ./internal/backend ./internal/cli |
     ForEach-Object {
         $record = $_ | ConvertFrom-Json
         if ($record.Output) { Write-Host -NoNewline $record.Output }

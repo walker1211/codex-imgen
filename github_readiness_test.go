@@ -35,6 +35,13 @@ func TestGitHubCIWorkflowReadiness(t *testing.T) {
 		"TestWindowsDatabaseLockAcrossProcesses",
 		"TestWindowsReferenceLocksAcrossDirectories",
 		"TestWindowsCleanupGuardsVerifiedHandle",
+		"./internal/parser",
+		"TestWindowsLocalFileURI",
+		"TestWindowsCodexDriveCase",
+		"TestWindowsThreadAliases",
+		"TestCodexFileURI/saved_and_thread",
+		"TestCodexFileURI/thread_only",
+		"TestImagesAPIRequestedFormatDiffers/png",
 		"TestOutputDirectoryReplacedBetweenDeliveries",
 		"TestSubmitRollbackSkipsReplacedDirectoryWithHardLink",
 	} {

@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -195,6 +196,14 @@ func (w recoveryWindow) completedImage(thread string, quiet time.Duration, pngOn
 	if err != nil {
 		return none, false
 	}
+	if runtime.GOOS == "windows" {
+		// A short (8.3) alias or a trailing dot can resolve to an old
+		// directory without matching any name in the pre-launch snapshot.
+		children, err := os.ReadDir(w.root)
+		if err != nil || !slices.ContainsFunc(children, func(e os.DirEntry) bool { return e.Name() == thread }) {
+			return none, false
+		}
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 || (pngOnly && !strings.EqualFold(filepath.Ext(entries[0].Name()), ".png")) {
 		return none, false
@@ -223,7 +232,7 @@ func (w recoveryWindow) completedImage(thread string, quiet time.Duration, pngOn
 		return none, false
 	}
 	r := verifiedImage{
-		ImageResult: parser.ImageResult{Path: path, URI: (&url.URL{Scheme: "file", Path: path}).String()},
+		ImageResult: parser.ImageResult{Path: path, URI: parser.FileURI(path)},
 		ext:         ext,
 		info:        info,
 		root:        w.directory,
