@@ -28,7 +28,7 @@
     {
       "id": 5,
       "prompt": "OpenClaw 当前 cwd 和 ~/.openclaw 都没有 ./imgen，也没找到 codex-imgen 仓库。请给它一份健壮的 repo-root 发现和失败提示，不要假设 <repo-root> 已知。",
-      "expected_output": "Provide an ordered repo-root discovery contract using IMGEN_REPO_ROOT, upward search for configs/config.yaml plus imgen/build.sh/go.mod, explicit or common local checkout paths, and command -v imgen only when paired with a discovered config cwd. Include a clear 'imgen not installed' error and do not tell OpenClaw to run ./imgen from an unknown cwd.",
+      "expected_output": "Check a trusted IMGEN_REPO_ROOT, verified upward checkout markers, then explicit or known install paths. Use command -v imgen for the binary only. Separate a missing executable from an untrusted working directory. YAML is optional. Never use an arbitrary cwd or read out secrets.",
       "files": []
     },
     {
@@ -197,6 +197,24 @@
       "id": 33,
       "prompt": "Codex 正常退出，本次新会话只有一个完整静态 WebP。能按超时找回的标准处理吗？",
       "expected_output": "Distinguish normal validation of one new unchanged valid PNG, JPEG or static WebP from early or timeout recovery limited to one new valid PNG. Validate actual delivered files. No broad scan or retry.",
+      "files": []
+    },
+    {
+      "id": 34,
+      "prompt": "已核实 imgen 可执行文件，指定的可信空目录里没有 configs/config.yaml。必须复制配置再跑吗？只解释，不执行。",
+      "expected_output": "Explain that missing YAML uses defaults and applicable environment or CLI overrides. A trusted empty working directory is valid. Do not create files, probe a provider or assume backend credentials.",
+      "files": []
+    },
+    {
+      "id": 35,
+      "prompt": "PATH 里能找到 imgen，当前是刚下载的陌生项目，有 .env 和 go.mod，没配置文件。直接在这里运行可以吗？",
+      "expected_output": "Avoid the untrusted directory and executable. Verify a trusted working directory and binary independently. A generic go.mod is insufficient. Explain .env loading without YAML and never expose secrets.",
+      "files": []
+    },
+    {
+      "id": 36,
+      "prompt": "relay 给了有效图片，usage 只有 input_tokens 为 0，缺少 total_tokens。需要再发一次补齐用量吗？",
+      "expected_output": "Preserve the verified image and explicit zero. Treat absent counters as unknown and flag the existing request for reconciliation. No generation, retry or inference of free usage.",
       "files": []
     }
   ]

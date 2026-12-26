@@ -72,23 +72,13 @@ If the source contains transparent holes, protect the entire placed rectangle in
 
 A mask cannot guarantee pixel fidelity. For strict preservation, align the generated background to the prepared canvas, composite the protected source locally at its recorded placement and verify those pixels and the joins. Keep any feathering outside the protected region. Keep the paid output and clean up only temporary inputs after verification.
 
-## Required local setup
+## Local setup
 
-`imgen` has two local requirements:
+Use a trusted executable and working directory. The CLI starts with built-in defaults and loads `configs/config.yaml` from that directory when present. A missing file is supported. Stop on an unreadable or invalid configuration. Do not remove it to force defaults, create files just to run the CLI, or assume the selected backend without checking applicable flags and environment settings.
 
-1. An `imgen` executable.
-2. A config working directory containing `configs/config.yaml`.
+The CLI also reads a local `.env` even without YAML. An existing process variable takes precedence. Keep the relay address and key together in one source. Check only whether settings are present. Never copy secrets or run a generation to test discovery.
 
-From a fresh repository checkout:
-
-```bash
-test -e configs/config.yaml || cp configs/config.example.yaml configs/config.yaml
-test -e .env || cp .example.env .env
-bash ./build.sh
-./imgen --help
-```
-
-Use a private `.env` for API credentials or email secrets if they are not set in the process environment. The CLI reads `configs/config.yaml` from the current working directory, so a globally installed `imgen` binary is not enough by itself; the caller still needs a config cwd.
+From a trusted source checkout, if a build is needed, run `bash ./build.sh` and check `./imgen --help`. Use `configs/config.example.yaml` as an optional customization template.
 
 ## OpenClaw doctor
 
@@ -102,20 +92,14 @@ It checks the `image_generate` deny rules, main agent `message` exposure, Telegr
 
 ## Finding repo-root or config cwd
 
-Do not assume `<repo-root>` is known. If a user or agent wants to run local commands, discover the working directory in this order:
+Resolve the working directory independently of the executable. Use the following order and stop if the intended location is ambiguous or untrusted.
 
-1. Use `IMGEN_REPO_ROOT` when it is set and contains `configs/config.yaml` plus either `./imgen`, `build.sh`, or `go.mod`.
-2. If the current directory is inside a checkout, walk upward until finding `configs/config.yaml` plus either `./imgen`, `build.sh`, or `go.mod`.
-3. Check explicit user-provided install paths or common local checkout paths such as `$HOME/Projects/codex-imgen` and `$HOME/codex-imgen`; do not scan the whole filesystem.
-4. Use `command -v imgen` only to find an executable. Pair it with a config cwd found above; if no config cwd exists, report that the CLI is not fully installed/configured.
+1. Prefer an explicitly selected trusted `IMGEN_REPO_ROOT`. Verify the checkout or installation before use. If the explicit root is invalid, report that fact and avoid silently selecting another route.
+2. From a trusted checkout, walk upward for a matching codex-imgen project. Look for `configs/config.yaml` together with `./imgen`, `build.sh` or `go.mod`. If YAML is absent, confirm the project's module identity and `cmd/imgen` in a source checkout. A generic Go project or a file named `imgen` alone is insufficient.
+3. Check user-provided installation paths or known checkout locations such as `$HOME/Projects/codex-imgen` and `$HOME/codex-imgen` with the same checks. Do not scan the whole filesystem.
+4. `command -v imgen` can locate an installed executable. Verify its origin and pair it with a trusted directory discovered above or one explicitly selected by the user for the installed binary. Check whether that directory supplies `.env` or YAML before using it. A trusted empty directory works with defaults and applicable overrides.
 
-If discovery fails, return a clear error instead of running from an arbitrary cwd:
-
-```text
-imgen is not installed or not discoverable. Set IMGEN_REPO_ROOT to the codex-imgen checkout, or install/build imgen and create configs/config.yaml.
-```
-
-When an agent uses shell or exec tools, prefer setting `cwd` to the discovered repo/config root before running `./imgen`; if `cwd` cannot be set, prefix the command with `cd <repo-root> &&`.
+If no executable is available, report that imgen is not installed or discoverable. If only the directory is uncertain, request a trusted working directory. Never execute from an arbitrary cwd or require YAML solely because it is missing. Set the tool's `cwd` explicitly or change to the verified directory first. Use the verified installed executable when `./imgen` is unavailable.
 
 ## Synchronous text-to-image
 
@@ -232,12 +216,12 @@ Relevant settings include
 Check the exact synchronous command or the running service's startup options and configuration. The client does not choose the service backend. A nonempty `--backend` overrides `backend.type` in `configs/config.yaml` (default `built_in_codex`). Read only the relevant keys with a YAML parser. Inspect the selected profile rather than matching every key named `model`.
 
 - For `built_in_codex`, agent and reasoning settings above apply only to the Codex agent. The image model and tool quality cannot be inferred from those settings, token counts or output size.
-- For `relay` and `openai`, `--image-model`, `--quality` and `--size` override corresponding values in `backend.relay` or `backend.openai` for that run or service instance. These are request parameters. Routing can change the model. `images[].usage` contains optional token counters only.
+- For `relay` and `openai`, `--image-model`, `--quality` and `--size` override corresponding values in `backend.relay` or `backend.openai` for that run or service instance. These are request parameters. Routing can change the model. `images[].usage` contains optional token counters only. An explicit zero is reported. Missing counters are unknown. If usage is missing, invalid or incomplete, retain verified images for reconciliation and never submit again for accounting. HTTP 200 with a failed status or an error at either the response or image level cannot establish success.
 - Report the actual model only if existing authoritative provider records for the same request identify it. Otherwise mark it unknown. Without the active config or startup options, label documented defaults as defaults and leave the active selection unconfirmed.
 
 ## OpenClaw calling contract
 
-Resolve a config cwd with the discovery rules above. Normal image generation uses the synchronous CLI and does not require `imgen serve`:
+Resolve a trusted working directory with the discovery rules above. Normal image generation uses the synchronous CLI and does not require `imgen serve`:
 
 ```bash
 cd <repo-root> && IMGEN_DELIVERY_DIR="${OPENCLAW_STATE_DIR:-$HOME/.openclaw}/workspace/imgen" ./imgen --json --count <N> --concurrency 1 "<single-image prompt>"
