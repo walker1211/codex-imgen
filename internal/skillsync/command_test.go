@@ -237,3 +237,62 @@ func TestRunHelp(t *testing.T) {
 		})
 	}
 }
+
+func TestRunApplyRejectsIncompleteSourceBeforeChangingTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, content string
+	}{
+		{"missing directory", "", ""},
+		{"empty directory", ".", ""},
+		{"missing entrypoint", "references/notes.md", "notes"},
+		{"empty entrypoint", "SKILL.md", ""},
+		{"blank entrypoint", "SKILL.md", " \n\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, home := t.TempDir(), t.TempDir()
+			source := CanonicalSkillDir(root)
+			if tc.file == "." {
+				if err := os.MkdirAll(source, 0755); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.file != "" {
+				writeFile(t, filepath.Join(source, tc.file), tc.content)
+			}
+			paths := DefaultPaths(root, home)
+			targets := []string{paths.openClawRepositoryDir(), paths.AgentsInstallDir, paths.OpenClawInstallDir, paths.ClaudeInstallDir}
+			for _, target := range targets {
+				writeFile(t, filepath.Join(target, "SKILL.md"), "installed")
+			}
+			var stderr bytes.Buffer
+			exit := Run([]string{"--apply", "--repo-root", root}, CommandContext{
+				Stderr:      &stderr,
+				UserHomeDir: func() (string, error) { return home, nil },
+			})
+			if exit != 1 || !strings.Contains(stderr.String(), "source invalid") {
+				t.Errorf("exit = %d, error = %s", exit, stderr.String())
+			}
+			for _, target := range targets {
+				assertFile(t, filepath.Join(target, "SKILL.md"), "installed")
+			}
+		})
+	}
+}
+
+func TestRunApplyRejectsCanonicalSource(t *testing.T) {
+	for _, flag := range []string{"--agents-dir", "--codex-dir", "--claude-dir", "--openclaw-dir"} {
+		t.Run(flag, func(t *testing.T) {
+			root, home := t.TempDir(), t.TempDir()
+			createSourceSkills(t, root)
+			source := CanonicalSkillDir(root)
+			var stderr bytes.Buffer
+			exit := Run([]string{"--apply", "--repo-root", root, flag, source}, CommandContext{
+				Stderr:      &stderr,
+				UserHomeDir: func() (string, error) { return home, nil },
+			})
+			if exit != 1 || !strings.Contains(stderr.String(), "overlap") {
+				t.Errorf("exit = %d, error = %s", exit, stderr.String())
+			}
+			assertFile(t, filepath.Join(source, "SKILL.md"), "agents skill")
+		})
+	}
+}

@@ -537,3 +537,215 @@ func containsLine(lines []string, want string) bool {
 	}
 	return false
 }
+
+func TestApplyRejectsOverlappingTreesBeforeChangingAnyTarget(t *testing.T) {
+	for _, scenario := range []string{"same", "ancestor", "descendant", "parent symlink", "root symlink", "mirror alias", "nested targets", "duplicate targets", "symlink to source child", "case alias", "symlink traversal"} {
+		t.Run(scenario, func(t *testing.T) {
+			home := t.TempDir()
+			root := filepath.Join(t.TempDir(), "skills", "imgen", "checkout")
+			createSourceSkills(t, root)
+			source := CanonicalSkillDir(root)
+			paths := DefaultPaths(root, home)
+			mirror := paths.openClawRepositoryDir()
+			install := paths.AgentsInstallDir
+			writeFile(t, filepath.Join(install, "keep.md"), "keep")
+			writeFile(t, filepath.Join(mirror, "keep.md"), "keep")
+			link := func(target, path string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			alias := filepath.Join(home, "custom", "skills")
+			dst := filepath.Join(alias, "imgen")
+			switch scenario {
+			case "same":
+				dst = source
+			case "ancestor":
+				dst = filepath.Dir(root)
+			case "descendant":
+				dst = filepath.Join(source, "new", "skills", "imgen")
+			case "parent symlink":
+				link(filepath.Dir(source), alias)
+			case "root symlink":
+				link(source, dst)
+			case "mirror alias":
+				if err := os.RemoveAll(filepath.Join(root, ".openclaw")); err != nil {
+					t.Fatal(err)
+				}
+				link(filepath.Join(root, ".agents"), filepath.Join(root, ".openclaw"))
+				writeFile(t, filepath.Join(mirror, "keep.md"), "keep")
+			case "nested targets":
+				dst = filepath.Join(install, "more", "skills", "imgen")
+			case "duplicate targets":
+				link(filepath.Dir(install), alias)
+			case "symlink to source child":
+				link(filepath.Join(source, "references"), alias)
+			case "case alias":
+				alt := filepath.Join(root, ".AGENTS", "skills", "imgen")
+				if !dirExists(alt) {
+					t.Skip("case-sensitive filesystem")
+				}
+				dst = filepath.Join(alt, "skills", "imgen")
+			case "symlink traversal":
+				base := filepath.Join(home, "link")
+				link(filepath.Join(root, ".agents", "skills"), base)
+				dst = base + string(filepath.Separator) + filepath.Join("..", "skills", "imgen")
+			}
+			paths = paths.WithClaudeInstallDir(dst)
+			if _, err := paths.Apply(); err == nil {
+				t.Error("overlap accepted")
+			}
+			assertFile(t, filepath.Join(source, "SKILL.md"), "agents skill")
+			assertFile(t, filepath.Join(mirror, "keep.md"), "keep")
+			assertFile(t, filepath.Join(install, "keep.md"), "keep")
+		})
+	}
+}
+
+func TestApplyRejectsCaseAliasesOnFirstInstall(t *testing.T) {
+	testFirstInstallAliases(t, "custom", "CUSTOM")
+}
+
+func TestApplyRejectsUnicodeAliasesOnFirstInstall(t *testing.T) {
+	t.Run("canonical", func(t *testing.T) { testFirstInstallAliases(t, "é", "e\u0301") })
+	t.Run("case fold", func(t *testing.T) { testFirstInstallAliases(t, "Straße", "strasse") })
+}
+
+func testFirstInstallAliases(t *testing.T, original, alias string) {
+	t.Helper()
+	for _, scenario := range []string{"same", "nested", "reversed", "parent symlink"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, home := t.TempDir(), t.TempDir()
+			createSourceSkills(t, root)
+			first := filepath.Join(home, original, "skills", "imgen")
+			parent := home
+			if scenario == "parent symlink" {
+				parent = filepath.Join(t.TempDir(), "alias")
+				if err := os.Symlink(home, parent); err != nil {
+					t.Fatal(err)
+				}
+			}
+			second := filepath.Join(parent, alias, "skills", "imgen")
+			if scenario != "same" {
+				second = filepath.Join(second, "nested", "skills", "imgen")
+			}
+			if scenario == "reversed" {
+				first, second = second, first
+			}
+			paths := DefaultPaths(root, home).WithAgentsInstallDir(first).WithClaudeInstallDir(second)
+			marker := filepath.Join(paths.openClawRepositoryDir(), "keep.md")
+			writeFile(t, marker, "old mirror")
+			if _, err := paths.Apply(); err != errTreeOverlap {
+				t.Errorf("expected overlap rejection, got %v", err)
+			}
+			assertFile(t, marker, "old mirror")
+			if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
+				t.Errorf("expected untouched home, got %d entries, err = %v", len(entries), err)
+			}
+		})
+	}
+}
+
+func TestApplyAllowsDistinctUnicodeInstallDirs(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	createSourceSkills(t, root)
+	paths := DefaultPaths(root, home).
+		WithAgentsInstallDir(filepath.Join(home, "é", "skills", "imgen")).
+		WithClaudeInstallDir(filepath.Join(home, "e\u0300", "skills", "imgen"))
+	if _, err := paths.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := paths.Check(); err != nil || len(result.Drift) != 0 {
+		t.Fatalf("unexpected install drift: %v, %v", result.Drift, err)
+	}
+}
+
+func TestApplyRejectsLinkRoutesThroughRemovedTrees(t *testing.T) {
+	for _, scenario := range []string{"source", "relative source", "mirror", "fresh install", "link before dotdot"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, home, external := t.TempDir(), t.TempDir(), t.TempDir()
+			paths := DefaultPaths(root, home)
+			install := paths.AgentsInstallDir
+			mirror := paths.openClawRepositoryDir()
+			source := CanonicalSkillDir(root)
+			writeFile(t, filepath.Join(install, "SKILL.md"), "old installation")
+			bridge := filepath.Join(install, "bridge")
+			link := func(target, path string) {
+				t.Helper()
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch scenario {
+			case "source":
+				link(external, bridge)
+				link(bridge, filepath.Join(root, ".agents"))
+			case "relative source":
+				rel, err := filepath.Rel(root, bridge)
+				if err != nil {
+					t.Fatal(err)
+				}
+				link(external, bridge)
+				link(rel, filepath.Join(root, ".agents"))
+			case "mirror":
+				link(external, bridge)
+				link(bridge, filepath.Join(root, ".openclaw"))
+			case "fresh install":
+				link(external, bridge)
+				link(bridge, filepath.Join(home, "custom"))
+				paths = paths.WithClaudeInstallDir(filepath.Join(home, "custom", "skills", "imgen"))
+			case "link before dotdot":
+				child := filepath.Join(external, "child")
+				if err := os.Mkdir(child, 0755); err != nil {
+					t.Fatal(err)
+				}
+				link(child, bridge)
+				link(bridge+string(filepath.Separator)+"..", filepath.Join(root, ".agents"))
+			}
+			writeFile(t, filepath.Join(source, "SKILL.md"), "source")
+			writeFile(t, filepath.Join(mirror, "SKILL.md"), "old mirror")
+			if _, err := paths.Apply(); err == nil || !strings.Contains(err.Error(), "overlap") {
+				t.Errorf("expected preflight overlap rejection, got %v", err)
+			}
+			assertFile(t, filepath.Join(install, "SKILL.md"), "old installation")
+			assertFile(t, filepath.Join(mirror, "SKILL.md"), "old mirror")
+			assertFile(t, filepath.Join(source, "SKILL.md"), "source")
+		})
+	}
+}
+
+func TestApplyAllowsSeparateSkillParentSymlink(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	createSourceSkills(t, root)
+	target := t.TempDir()
+	alias := filepath.Join(home, "skills")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	paths := DefaultPaths(root, home).WithAgentsInstallDir(filepath.Join(alias, "imgen"))
+	if _, err := paths.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, filepath.Join(target, "imgen", "SKILL.md"), "agents skill")
+}
+
+func TestApplyAllowsSeparateMultiHopParentSymlink(t *testing.T) {
+	root, home, target := t.TempDir(), t.TempDir(), t.TempDir()
+	createSourceSkills(t, root)
+	alias := filepath.Join(home, "skills")
+	if err := os.Symlink(target, filepath.Join(home, "bridge")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("bridge", alias); err != nil {
+		t.Fatal(err)
+	}
+	paths := DefaultPaths(root, home).WithAgentsInstallDir(filepath.Join(alias, "imgen"))
+	if _, err := paths.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, filepath.Join(target, "imgen", "SKILL.md"), "agents skill")
+}

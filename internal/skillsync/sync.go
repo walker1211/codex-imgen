@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 type Paths struct {
@@ -160,12 +163,17 @@ func (p Paths) Apply() (Result, error) {
 		return Result{}, fmt.Errorf("agents source invalid: %w", err)
 	}
 	pairs := p.Pairs()
+	openClawRepositoryDir := p.openClawRepositoryDir()
+	trees := []string{sourceDir, openClawRepositoryDir}
 	for _, pair := range pairs {
 		if err := validateDestination(pair.DestinationDir, pair.InstallParent); err != nil {
 			return Result{}, fmt.Errorf("%s destination invalid: %w", pair.Name, err)
 		}
+		trees = append(trees, pair.DestinationDir)
 	}
-	openClawRepositoryDir := p.openClawRepositoryDir()
+	if err := validateDisjointTrees(trees); err != nil {
+		return Result{}, err
+	}
 	if err := os.RemoveAll(openClawRepositoryDir); err != nil {
 		return Result{}, fmt.Errorf("remove openclaw repository skill: %w", err)
 	}
@@ -301,6 +309,9 @@ func validateSource(root string) error {
 	if err != nil {
 		return err
 	}
+	if _, ok := files["SKILL.md"]; !ok {
+		return errors.New("missing SKILL.md")
+	}
 	markers := []string{"T" + "BD", "TO" + "DO", "PLACE" + "HOLDER"}
 	secretAssignments := []string{"EMAIL_SMTP_AUTH_CODE=", "ANTHROPIC_API_KEY=", "OPENAI_API_KEY="}
 	for rel, path := range files {
@@ -309,6 +320,9 @@ func validateSource(root string) error {
 			return err
 		}
 		text := string(content)
+		if rel == "SKILL.md" && strings.TrimSpace(text) == "" {
+			return errors.New("empty SKILL.md")
+		}
 		for _, marker := range markers {
 			if strings.Contains(text, marker) {
 				return fmt.Errorf("%s contains unresolved marker %q", rel, marker)
@@ -330,6 +344,12 @@ func validateDestination(path string, installParent string) error {
 	if !filepath.IsAbs(installParent) {
 		return fmt.Errorf("expected install parent must be absolute: %s", installParent)
 	}
+	// Clean and RemoveAll can resolve ".." differently after a symlink.
+	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
+		if part == ".." {
+			return errors.New("destination must not contain parent traversal")
+		}
+	}
 	clean := filepath.Clean(path)
 	cleanParent := filepath.Clean(installParent)
 	if filepath.Base(clean) != "imgen" {
@@ -346,6 +366,155 @@ func validateDestination(path string, installParent string) error {
 		return fmt.Errorf("destination outside expected install parent %s: %s", cleanParent, path)
 	}
 	return nil
+}
+
+var errTreeOverlap = errors.New("skill source, mirror and install destinations must not overlap")
+
+// Fresh targets have no file identity. Compare canonically equivalent names
+// and full case folds without creating probes or changing the actual paths.
+func installPathKey(path string) string {
+	return norm.NFD.String(cases.Fold().String(norm.NFD.String(path)))
+}
+
+// Preflight the entire copy plan before removing even the first target.
+func validateDisjointTrees(paths []string) error {
+	type tree struct {
+		path, resolved string
+		info           fs.FileInfo
+	}
+	trees := make([]tree, 0, len(paths))
+	var toRemove []fs.FileInfo
+	for i, path := range paths {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(abs)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if info != nil && !info.IsDir() {
+			return errors.New("skill root must be a directory, not a symlink or file")
+		}
+		if i > 0 && info != nil { // The first tree is the read-only source.
+			toRemove = append(toRemove, info)
+		}
+		resolved, err := resolveInstallPath(abs)
+		if err != nil {
+			return err
+		}
+		trees = append(trees, tree{abs, resolved, info})
+	}
+	for i, root := range trees {
+		if err := validateTreeParents(filepath.Dir(root.path), toRemove); err != nil {
+			return err
+		}
+		pathKey, resolvedKey := installPathKey(root.path), installPathKey(root.resolved)
+		for j, other := range trees {
+			if i == j {
+				continue
+			}
+			for _, dir := range []string{other.path, other.resolved} {
+				for {
+					info, err := os.Stat(dir)
+					if err != nil && !errors.Is(err, fs.ErrNotExist) {
+						return err
+					}
+					if root.info != nil && info != nil {
+						if os.SameFile(root.info, info) {
+							return errTreeOverlap
+						}
+					} else if key := installPathKey(dir); key == pathKey || key == resolvedKey {
+						return errTreeOverlap
+					}
+					if filepath.Dir(dir) == dir {
+						break
+					}
+					dir = filepath.Dir(dir)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// A link can reach another link inside a tree about to be removed, then
+// leave it again. Neither the original nor the final path shows that hop.
+func validateTreeParents(parent string, roots []fs.FileInfo) error {
+	volume := filepath.VolumeName(parent)
+	dir := volume + string(filepath.Separator)
+	pending := filepath.ToSlash(parent[len(volume):])
+	for links := 0; pending != ""; {
+		part, rest, _ := strings.Cut(pending, "/")
+		pending = rest
+		if part == "" || part == "." {
+			continue
+		}
+		next := filepath.Join(dir, part)
+		info, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrNotExist) {
+			// resolveInstallPath already rejected dangling links. The
+			// missing suffix of a fresh install has no links to follow.
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			links++
+			if links > 255 {
+				return errors.New("too many skill path symlinks")
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return err
+			}
+			if filepath.IsAbs(target) {
+				volume = filepath.VolumeName(target)
+				dir = volume + string(filepath.Separator)
+				target = target[len(volume):]
+			} else if filepath.VolumeName(target) != "" {
+				return errors.New("cannot resolve drive-relative skill symlink")
+			} else if len(target) > 0 && os.IsPathSeparator(target[0]) {
+				dir = volume + string(filepath.Separator)
+			}
+			// Keep ".." until all links before it have been visited.
+			pending = filepath.ToSlash(target) + "/" + pending
+			continue
+		}
+		for _, root := range roots {
+			if os.SameFile(root, info) {
+				return errTreeOverlap
+			}
+		}
+		dir = next
+	}
+	return nil
+}
+
+// Fresh installs often have several missing components. Resolve the closest
+// existing ancestor, failing closed on broken or cyclic symlinks.
+func resolveInstallPath(path string) (string, error) {
+	dir := path
+	for {
+		_, err := os.Lstat(dir)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrNotExist) || dir == filepath.Dir(dir) {
+			return "", err
+		}
+		dir = filepath.Dir(dir)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	suffix, err := filepath.Rel(dir, path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(real, suffix), nil
 }
 
 func listFiles(root string) (map[string]string, error) {
