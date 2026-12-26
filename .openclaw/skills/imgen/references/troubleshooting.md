@@ -1,101 +1,80 @@
-# imgen Troubleshooting Reference
+# imgen troubleshooting
 
-Use this order when a service job is slow, failed, stuck, retried, or missing images.
+## Start with existing evidence
 
-## 1. Check job status
+Do not make live probes, generate test images, resubmit a job, replay a WebSocket frame, restart a service or switch providers by default. A timeout, lost response or missing file does not prove the request failed before billing. Check existing outputs, attempt records and any available provider receipts. Preserve successes. Report uncertain outcomes and obtain explicit authorization before any new chargeable action.
 
-```bash
-./imgen status <job-id>
-./imgen get <job-id>
-./imgen list
-```
+Determine the original command, requested count and mode. Resolve the effective backend from that run's `--backend` or `backend.type`. For managed jobs and realtime use the server startup settings. If unknown, describe the alternatives without guessing. See [model selection](imgen-usage.md#determine-the-model).
 
-Use `cancel` only when the user wants to stop the job:
+Keep evidence local. Never paste raw config, logs, process output, prompts, credentials, connection details or provider responses. Share only the subsystem, stage, safe error code, timeout or HTTP status and request ID for diagnostics.
 
-```bash
-./imgen cancel <job-id>
-```
+## Choose the invocation mode
 
-## 2. Inspect image attempts
+- **Synchronous CLI**. Inspect the saved exit status and JSON or text output, including stdout on failure. There is no service job or SQLite attempt record. Check the generating process's `IMGEN_DELIVERY_DIR` override, then `backend.delivery_dir`. Apply the [result checks](imgen-usage.md#validate-results). Count verified files against the original request even when `ok` is true. For `partial_success`, preserve valid files and distinguish failed, cancelled and unknown indexes.
+- **Managed service job**. Start with saved `status` or `get --json` output. For an authorized lookup against the known local service, use `./imgen get --json <job-id>` or `./imgen status <job-id>`. Use `./imgen list` only to locate a job when needed. A successful lookup can describe a failed job. Check requested and effective counts, per-image states and files. Inspect attempts, applicable phases and then existing service logs (`logs/out.log` for repository scripts). Never use `submit` for diagnosis.
+- **Realtime WebSocket**. Inspect saved session and item events, requested counts, completed paths and any disconnect. No submit job or SQLite rows exist. Do not open another generation session to recover events.
 
-When using the default local SQLite database path from the README examples:
+## Managed job records only
 
-```bash
-sqlite3 .data/imgen.db \
-  "select job_id,image_index,attempt,status,duration_ms,path,last_error from job_image_attempts where job_id='<job-id>' order by image_index,attempt;"
-```
+Use the service process's working directory and home. Read `configs/config.yaml` as YAML. Use nonempty `storage.sqlite_path` directly. Otherwise use `imgen.db` under `storage.data_dir`, defaulting to `~/.local/share/codex-imgen`. Expand a leading `~/` and resolve relative paths against the service working directory. Do not assume a database under the checkout, create a missing file, migrate a schema or edit any row.
 
-Use this to see which image index retried, failed, completed, and which path or error was recorded.
-
-## 3. Inspect phase timings
+For a known job, this local example uses Python 3 with PyYAML and an existing config. Set `job_id` to the supplied identifier. If the config is unavailable, confirm the server's actual settings before using any default. Use an existing YAML reader if PyYAML is unavailable.
 
 ```bash
-sqlite3 .data/imgen.db \
-  "select image_index,attempt,phase,elapsed_ms,detail from job_image_attempt_phases where job_id='<job-id>' order by image_index,attempt,occurred_at_ms;"
+python3 - "$job_id" <<'PY'
+import sqlite3, sys
+from contextlib import closing
+from pathlib import Path
+import yaml
+
+def local_path(value):
+    return Path.home() / value[2:].lstrip("/") if value.startswith("~/") else Path(value)
+
+try:
+    config = yaml.safe_load(Path("configs/config.yaml").read_text()) or {}
+    storage = config.get("storage") or {}
+    db = storage.get("sqlite_path")
+    data = storage.get("data_dir") or "~/.local/share/codex-imgen"
+    path = (local_path(db) if db else local_path(data) / "imgen.db").resolve(strict=True)
+    if not path.is_file() or not sys.argv[1]:
+        raise SystemExit("Existing database and job ID required")
+    queries = [
+        "SELECT status,requested_count,effective_count,effective_concurrency FROM jobs WHERE job_id=?",
+        "SELECT image_index,status FROM job_images WHERE job_id=? ORDER BY image_index",
+        "SELECT image_index,attempt,status,duration_ms FROM job_image_attempts WHERE job_id=? ORDER BY image_index,attempt",
+        "SELECT image_index,attempt,phase,elapsed_ms FROM job_image_attempt_phases WHERE job_id=? ORDER BY image_index,attempt,occurred_at_ms,id",
+    ]
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+        for query in queries:
+            for row in connection.execute(query, (sys.argv[1],)):
+                print(row)
+except (OSError, ValueError, AttributeError, RuntimeError, sqlite3.Error, yaml.YAMLError):
+    raise SystemExit("Read-only inspection failed. Verify service settings, file and schema locally.")
+PY
 ```
 
-Interpret common phases this way:
+Check per-job concurrency against `scheduler.default_job_concurrency`, `scheduler.max_job_concurrency` and the shared `scheduler.global_max_concurrency`. After a restart, maintenance can close abandoned work as failed while preserving completed images. Check `maintenance_interval` and `task_lease_timeout`. Do not assume an expired or queued item is safe to send again. Cancel only an active job at the user's request. Recovery verifies unique files, closes unfinished work and never sends another generation request. A final status write can be retried independently of generation.
 
-- `process.started` is late: Codex CLI startup or system scheduling is slow.
-- `stdout.thread_started` is late: Codex CLI initialization, network, or conversation creation is slow.
-- `stdout.turn_started` to `image.file_detected` is long: image generation or file writing is the main cost.
-- `image.file_detected` to `stdout.turn_completed` is long: the file appeared before Codex finished final response work.
-- `stdout.turn_completed` to `process.exited` is long: Codex turn completed but the CLI process exited slowly.
-- No `stdout.turn_completed` and `image.file_detected` to `process.exited` is long: image appeared but Codex CLI cleanup was slow.
-- No `image.file_detected` and `stdout.turn_started` to `stdout.saved_to` or `process.exited` is long: model or imagegen tool execution is still the likely bottleneck.
-- `process.exited` to `parser.completed` is long: local parsing or generated image discovery is slow.
+Older services ignore the database lock. If startup refuses unfinished legacy jobs, do not bypass the check during diagnosis. Only after an authorized upgrade and confirmation that the old service has stopped may `serve --adopt-legacy-jobs` be used once with the same backend and configuration. Normal restarts need no adoption flag.
 
-## 4. Check service logs
+## Choose the backend
 
-When service mode was started with repository scripts, inspect:
+### Built-in Codex
 
-```bash
-logs/out.log
-```
+- Check local executable help for `<backend.command> exec --json` support, login and permission evidence, tool availability, working directory and timeout. Do not invoke the image tool to test it. Only a confirmed failure to launch Codex permits another startup attempt, up to `scheduler.max_attempts` including the first. A started process can incur charges even if it exits with no output. Review existing attempts before considering further action.
+- For managed jobs, compare phase timestamps within each attempt. Delays before `process.started` or `stdout.thread_started` concern startup. `stdout.turn_started` to `image.file_detected` covers generation and writing. Later `stdout.turn_completed`, `process.exited` and `parser.completed` help separate final response, shutdown and local discovery. Missing phases alone do not prove a cause.
+- Use only the exact new thread from this invocation under `~/.codex/generated_images/<thread-id>/`. On normal exit the only file must be a valid, unchanged PNG, JPEG or static WebP. Early completion and timeout recovery require a single PNG from the new thread identified by `thread.started`. A three-second quiet period permits early completion, with a separate check once the process stops at timeout. A `Saved to` message alone, pre-existing directory, multiple files, symlink, empty or damaged file is insufficient. Do not scan other threads, choose the newest file or delete anything to force recovery.
+- Verify the delivered copy before considering cleanup. With `cleanup_source_thread_dir`, only a verified unchanged source and empty directory can be removed after safe delivery. The Codex file limit protects active batches and can be exceeded until a later delivery. Preserve ambiguous originals.
 
-Look for startup errors, config load errors, backend command failures, scheduler messages, and email notification failures.
+### Images API
 
-## 5. Verify backend compatibility
+- **Relay**. Check presence of `IMGEN_RELAY_BASE_URL` and `IMGEN_RELAY_API_KEY` as a pair from the same source. If either process variable is set, both must come from the process. Never substitute official credentials. Confirm the selected `backend.relay` request options from local evidence.
+- **Direct OpenAI**. Check presence of `IMGEN_OPENAI_API_KEY` and the selected `backend.openai` request options. Do not use relay settings or Codex login as a substitute.
+- **Both**. Paid service clients and servers also need a matching independent `IMGEN_SERVICE_TOKEN` and loopback binding. Synchronous calls do not. Distinguish local validation, authentication, HTTP status, timeout, decoding and delivery errors. No Codex thread or CLI phase timings apply. Inspect the delivery directory or the data directory's `images/` folder. Check actual format and dimensions as described in [API usage](imgen-usage.md#optional-images-api).
+- Each output has one API attempt. A missing local file can still correspond to a billed request. Check existing receipts by request ID when available. Never replay a batch or change providers to diagnose a missing result.
 
-First verify through the stable `imgen` contract:
+## Unexpected blur or changes after editing
 
-```bash
-./imgen --json '生成一张 Q 版小龙吉祥物，白底，单图'
-```
+Review the saved arguments and local inputs against the [editing workflow](imgen-usage.md#choose-the-edit). A separate `--mask` can protect a blurry center from restoration. Pasting it back can undo a successful enhancement. A transparent padded `--image` alone allows a single whole-image request to fill margins and restore detail. Already extended images need only restoration, and sharp frames at the target ratio can be resized locally. Never initiate another generation as a diagnostic.
 
-Treat the run as successful only when JSON contains `ok: true` and non-empty `images[].path` values. Exit code 0 without image paths is not enough.
-
-Only run native Codex CLI checks when the executable supports `exec --json`:
-
-```bash
-codex exec --help
-codex exec --json -- '$imagegen 生成一张 Q 版小龙吉祥物，白底，单图'
-codex exec --json --image ./1.png -- '$imagegen 保留主体构图和姿态，改成高质量 3D 手办渲染风格，单图'
-```
-
-Keep the `--` separator before the prompt.
-
-If the local tool is `ccs codex` and `ccs codex exec --json` reports `unknown option '--json'`, do not use it as an `imgen` backend. Current `imgen` calls `<backend.command> exec --json ...`; a wrapper that lacks this interface needs a dedicated adapter before it can be used reliably.
-
-Native output must expose a parseable image path, such as `Saved to: file://...`, or a `thread.started` event that lets `imgen` discover files under `~/.codex/generated_images/<thread_id>`. Otherwise the expected failure is `image path not found in codex output`.
-
-## 6. Configuration checks
-
-Check these config values when failures mention config, storage, backend, scheduler, or email:
-
-- `server.listen`
-- `storage.data_dir`
-- `storage.sqlite_path`
-- `scheduler.default_job_concurrency`
-- `scheduler.max_job_concurrency`
-- `scheduler.max_count_per_job`
-- `scheduler.task_lease_timeout`
-- `scheduler.max_attempts`
-- `backend.command`
-- `backend.model`
-- `backend.cwd`
-- `backend.timeout`
-- `email.enabled`
-- `.env` key `EMAIL_SMTP_AUTH_CODE`
-
-Do not ask the user to paste secret values.
+Inspect faces, text and logos for unintended redraws. When exact protected pixels were requested, compare the placed source and seams after local compositing. Keep the original generation and distinguish a local delivery or compositing issue from an uncertain provider result.

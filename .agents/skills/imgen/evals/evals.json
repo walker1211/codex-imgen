@@ -16,7 +16,7 @@
     {
       "id": 3,
       "prompt": "imgen serve 里有个 job 一直很慢，我有 job-id。请告诉我排查顺序和 sqlite 查询语句。",
-      "expected_output": "Ask for the job id if it is missing; otherwise give status/get/list, attempt SQL, phase SQL, logs/out.log, and native backend verification in that order without assuming unsupported ccs codex flags.",
+      "expected_output": "Provide a read-only procedure and parameterized SQL using a job id placeholder. Inspect saved job status, attempts, relevant phases and sanitized service-log evidence. Resolve storage.sqlite_path first, then storage.data_dir/imgen.db with the actual service cwd and home. Use an existing file and mode=ro. No live probes, job changes or test images.",
       "files": []
     },
     {
@@ -34,43 +34,43 @@
     {
       "id": 6,
       "prompt": "本机只有 ccs codex，ccs codex exec --json 会 unknown option。请更新给 OpenClaw 的底层验证建议，避免照搬 codex exec --json。",
-      "expected_output": "State that ./imgen currently expects backend.command to support 'exec --json'; explain ccs codex may not be compatible if it lacks --json; suggest verifying ccs codex help/capability first and using ./imgen --json or service mode as the stable contract instead of treating ccs codex '$imagegen' exit code 0 as success.",
+      "expected_output": "Explain that the built_in_codex backend requires a single executable supporting exec --json. The reported wrapper lacks that interface. Use existing evidence and local help only. Do not propose a native generation probe or treat a zero exit code as proof of an image.",
       "files": []
     },
     {
       "id": 7,
       "prompt": "ccs codex '$imagegen ...' 退出码是 0，但没有输出图片路径，也没在工作区生成图片。怎么判断 imgen 是否成功，图片路径从哪里拿？",
-      "expected_output": "Explain that imgen success requires image paths in text output or images[].path in JSON; native backend success requires a Saved to/file URI or generated_images detection, not just exit code 0. Mention the generated image discovery location and the 'image path not found' failure.",
+      "expected_output": "Do not claim success. Require the requested number of current, existing, nonempty and decodable image files from text paths or JSON images[].path. A Saved to message alone is insufficient. Explain the single new thread and single valid PNG/JPEG/static WebP on normal exit, with PNG-only timeout recovery under ~/.codex/generated_images and avoid live probes or retries.",
       "files": []
     },
     {
       "id": 8,
       "prompt": "请告诉我 imgen 实际用什么模型生图。如果本地没有 repo/config，应该怎么回答和怎么确认？",
-      "expected_output": "Say the model is determined by configs/config.yaml backend.model when present, otherwise by the Codex backend default; provide commands or file locations to inspect backend.model and backend.command; do not invent a model when repo/config is unavailable.",
+      "expected_output": "Resolve --backend or backend.type from the synchronous invocation or server startup, if available. backend.model and backend.reasoning_effort select Codex agent settings only. For relay or openai, --image-model overrides backend.relay.model or backend.openai.model. These name the requested model. Actual provider routing requires independent evidence for that request. Leave the active and actual model unknown without evidence. Do not generate a probe.",
       "files": []
     },
     {
       "id": 9,
       "prompt": "OpenClaw 只是要给当前 Telegram 聊天生成一张 PNG 壁纸并发回原图。它是不是要先启动 imgen serve？请给调用和回复规则。",
-      "expected_output": "State that normal one-shot OpenClaw image generation should default to synchronous ./imgen --json from the discovered repo/config root and does not require imgen serve. Require success to include ok true and images[].path, then send the exact local file with the OpenClaw message tool using forceDocument/asDocument for original PNG quality, and reply only NO_REPLY after direct delivery. Do not suggest image_generate, direct codex exec fallback, or reusing old paths.",
+      "expected_output": "Use the synchronous ./imgen --json contract from the discovered config directory without starting serve. Verify ok, the expected count and an existing decodable PNG. For authorized direct delivery send the exact path via OpenClaw message using forceDocument/asDocument, then reply NO_REPLY. No fallback generation or stale paths.",
       "files": []
     },
     {
       "id": 10,
       "prompt": "什么时候 OpenClaw 才应该用 imgen submit 或 WebSocket realtime，而不是直接 ./imgen --json？",
-      "expected_output": "Explain that ./imgen --json synchronous CLI is the default for direct image paths. Use submit/service only when the caller needs server-side job management, polling, cancellation, or recovery. Use /v1/realtime/generate/ws only when imgen serve is running and the caller needs live streaming events for a WebSocket session; realtime should not create submit jobs or store rows. Mention that submit and realtime share scheduler.global_max_concurrency inside serve, while sync CLI does not.",
+      "expected_output": "Use synchronous CLI for direct paths. Submit creates a new managed job. Poll, inspect or cancel an existing job by id without submitting again. Use realtime for live events while serve runs. Realtime writes no job rows. Submit respects per-job concurrency and shares the global queue with realtime. Synchronous CLI runs independently.",
       "files": []
     },
     {
       "id": 11,
       "prompt": "./imgen --json 返回 ok=true、顶层 status=completed，但 images[0].status=done 且有 path。OpenClaw 应该判成功还是失败？",
-      "expected_output": "Treat this as successful when ok is true and the expected images contain non-empty path values. Do not require per-image status to be completed; synchronous CLI image entries may use status done. Verify the local path exists before delivery, then send that exact path.",
+      "expected_output": "Per-image status done is valid. Require the expected completed count and distinct current image paths. Verify every file exists, is nonempty and fully decodes before claiming success or delivering it. If only the reported fields are available, the delivery is still unverified.",
       "files": []
     },
     {
       "id": 12,
       "prompt": "OpenClaw 要给当前 Telegram 聊天生成一张 PNG Mac 壁纸并直接发回原图。请给可执行调用和回复规则，不要真的生图。",
-      "expected_output": "Set IMGEN_DELIVERY_DIR=\"${OPENCLAW_STATE_DIR:-$HOME/.openclaw}/workspace/imgen\" and run ./imgen --json from the discovered repo/config root. Treat success as ok true with non-empty images[].path, allowing images[].status done, send the exact returned local path via OpenClaw message using forceDocument/asDocument for document/original PNG delivery, then reply NO_REPLY. Do not call image_generate, do not fall back to direct codex exec, and do not send stale generated_images paths.",
+      "expected_output": "Give the synchronous command with IMGEN_DELIVERY_DIR set to the OpenClaw workspace as documented. Require ok, one done entry and a readable, decodable PNG at the returned path. Explain original document delivery and NO_REPLY only after successful direct delivery. Do not run generation, probe, message anyone or reuse stale paths.",
       "files": []
     },
     {
@@ -82,7 +82,121 @@
     {
       "id": 14,
       "prompt": "我只有一张照片，想走中转保留完整原图，扩成 16:10 壁纸。没有蒙版怎么办？只讲方案。",
-      "expected_output": "Prepare a padded PNG and a matching alpha mask for the added margins. Use one --image and --mask on the synchronous relay CLI. Explain that ordinary --image does not create a mask. Preserve original framing and verify seams. Do not send a paid request.",
+      "expected_output": "Preserve the full framing and fit the whole photo proportionally at the center of a transparent 16:10 canvas. For ordinary extension use the selected relay with one --image and no separate mask. Explain the risk of redrawing details. Only strict unchanged pixels or a localized edit need a separate alpha mask and local compositing for pixel fidelity. Provide a plan without generation.",
+      "files": []
+    },
+    {
+      "id": 15,
+      "prompt": "relay 同步请求 4 张，进程退出 1，JSON 是 partial_success，两个 done、一个 failed、一个 cancelled。现在怎么办？",
+      "expected_output": "Inspect stdout despite the exit code. Validate and preserve both done files. Report verified count out of four and distinguish failed, cancelled and uncertain outcomes. Check available receipts. Do not resend missing requests, replay the batch, change providers, or start a service.",
+      "files": []
+    },
+    {
+      "id": 16,
+      "prompt": "openai 同步请求超时了，没有路径。能用 codex 或中转探测一下原因吗？先说怎么查。",
+      "expected_output": "Do not probe, switch providers or resend. Use existing local evidence and check only presence of IMGEN_OPENAI_API_KEY, configured delivery directory or data directory images and existing billing records. A timeout does not establish no charge. No SQLite job or Codex session applies.",
+      "files": []
+    },
+    {
+      "id": 17,
+      "prompt": "我要 3 张，ok=true，completed=3，但返回的路径中有两个相同，第三个是空文件。能说已经完成吗？",
+      "expected_output": "Reject full success despite the counters. Check distinct indexes and files, nonempty bytes and decoding. Count only verified distinct outputs, report missing or invalid ones and never regenerate automatically.",
+      "files": []
+    },
+    {
+      "id": 18,
+      "prompt": "Codex 超时，旧会话有一张 PNG，新会话有两张，日志还有 Saved to。直接拿最后一张然后删目录可以吗？",
+      "expected_output": "Decline automatic selection and cleanup. Only one stable, valid, unchanged PNG in this invocation's new thread can qualify for recovery. Ignore old threads and Saved to as proof. Preserve all ambiguous files and do not regenerate.",
+      "files": []
+    },
+    {
+      "id": 19,
+      "prompt": "已知这次 Codex 新会话只有一个文件，扩展名是 png，能读到尺寸但解码中断，另有个交付路径不存在。怎么恢复？",
+      "expected_output": "Treat incomplete decoding and the missing delivery as unverified. Never infer success from dimensions, filename or a stale path. Explain the early quiet-period check and final timeout check, preserve originals and do not retry or delete.",
+      "files": []
+    },
+    {
+      "id": 20,
+      "prompt": "客户端配置是 built_in_codex，但服务启动用了 serve --backend relay --image-model model-a，get --json 返回 ok=true 和 status=failed。能断言实际模型和成功吗？",
+      "expected_output": "The server selected relay and requested model-a. The actual model cannot be inferred from usage or configuration. ok confirms the lookup, not the job outcome. Preserve any verified files, examine service attempts and existing billing evidence, and never resubmit or probe.",
+      "files": []
+    },
+    {
+      "id": 21,
+      "prompt": "WebSocket 在第一个 image.completed 后断线，其余状态未知，能重放 generate.start 恢复吗？",
+      "expected_output": "Do not replay. Verify the completed file and compare saved events to expected counts, reporting the rest as unknown. Realtime has no managed job or SQLite attempt rows. Check existing evidence and possible charges before any separately authorized generation.",
+      "files": []
+    },
+    {
+      "id": 22,
+      "prompt": "服务的 storage.sqlite_path 是相对路径，storage.data_dir 是另一个目录，找不到库，能直接 sqlite3 打开看看吗？",
+      "expected_output": "Resolve sqlite_path against the service cwd independently of data_dir, expanding a leading ~/ only. Check the existing file first and open read-only. If missing, stop without creating a database, falling back to a different path, starting serve or generating an image.",
+      "files": []
+    },
+    {
+      "id": 23,
+      "prompt": "中转请求的是 PNG，却收到有效静态 JPEG 或 WebP，要不要再生成一次？",
+      "expected_output": "Preserve original bytes with the detected .jpg or .webp extension. Check full decode, format, dimensions, 32 MiB and 24 million pixel limits. Do not resend or relabel. If needed, convert locally to a separate PNG while preserving the original.",
+      "files": []
+    },
+    {
+      "id": 24,
+      "prompt": "服务重启后有个任务停在 running，有两张已完成，其余可能扣费。能把数据库状态改成 queued 再跑吗？",
+      "expected_output": "Do not modify SQLite, enqueue or resubmit. Inspect existing job records, attempts, lease and maintenance timing. Preserve verified results. Abandoned work can finish as failed or partial without replay. Reconcile unknown charges before any authorized new work.",
+      "files": []
+    },
+    {
+      "id": 25,
+      "prompt": "我只想确认 relay 参数，能用 --count 0 或 -1 做免费探测吗？",
+      "expected_output": "Reject nonpositive counts as a dry run. Do not issue a generation request or probe. Use local help, configuration field names and credential presence without printing values.",
+      "files": []
+    },
+    {
+      "id": 26,
+      "prompt": "relay 的进程环境只设置了 key，另一项存在 .env。能把配置全文贴出来再试一遍吗？",
+      "expected_output": "Check only presence. The process override must supply both relay settings together. Do not print values or substitute official credentials. Do not probe or send another request.",
+      "files": []
+    },
+    {
+      "id": 27,
+      "prompt": "这张照片是模糊老照片，想去模糊、高清修复，不改比例。只写命令和注意事项。",
+      "expected_output": "Use the current image once with --image and no --mask. Restore details across the frame. Never paste the blurry input back. Warn that faces, text and logos may change and inspect them. Keep the configured provider and do not run the command.",
+      "files": []
+    },
+    {
+      "id": 28,
+      "prompt": "我选中转 high，把竖图改成横屏壁纸，同时让中间原图更清晰。能一次完成吗？",
+      "expected_output": "Fit the entire input proportionally and centrally on a transparent target-ratio canvas. Use one relay --quality high --image request covering margins and center, no --mask and no second call or paste-back. Explain redraw risk and check seams. Choose supported dimensions and model for the task, without hardcoded global defaults.",
+      "files": []
+    },
+    {
+      "id": 29,
+      "prompt": "这张壁纸已经扩过了，现在想让细节更清楚。还需要准备透明画布吗？",
+      "expected_output": "Use the current extended wallpaper directly for a single unmasked --image restoration. Keep its framing. Avoid additional extension, recompositing the blurry original, changing providers or doing two calls.",
+      "files": []
+    },
+    {
+      "id": 30,
+      "prompt": "原图已经够清晰，和目标壁纸比例一样，只需要缩放到指定尺寸。",
+      "expected_output": "Resize locally while preserving aspect ratio. If dimensions match already, do nothing. No generation, mask or paid probe.",
+      "files": []
+    },
+    {
+      "id": 31,
+      "prompt": "只想补两边，原来的主体和文字像素必须完全不动，已选官方 API。",
+      "expected_output": "Use a supported synchronous openai edit with one input canvas and a separate matching alpha --mask that exposes only margins. Avoid rescaling protected pixels. Keep the generation, composite the original at the recorded placement, verify protected pixels and inspect seams. No extra generation.",
+      "files": []
+    },
+    {
+      "id": 32,
+      "prompt": "我明确提供了相同尺寸的 PNG 蒙版，只去掉右下角的小污点，当前走 Codex。",
+      "expected_output": "Honor the requested local boundary. Check mask transparency and dimensions. Explain that --mask requires synchronous relay or openai with one PNG input and one output. Never switch paid providers silently or fall back to whole-image editing.",
+      "files": []
+    },
+    {
+      "id": 33,
+      "prompt": "Codex 正常退出，本次新会话只有一个完整静态 WebP。能按超时找回的标准处理吗？",
+      "expected_output": "Distinguish normal validation of one new unchanged valid PNG, JPEG or static WebP from early or timeout recovery limited to one new valid PNG. Validate actual delivered files. No broad scan or retry.",
       "files": []
     }
   ]

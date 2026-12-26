@@ -1,6 +1,6 @@
 ---
 name: imgen
-description: "Default image workflow for this user. Use for ordinary raster image generation or editing, text-to-image, image-to-image, codex-imgen/imgen CLI or service jobs, imgen troubleshooting, and OpenClaw integration. Prefer imgen over the system imagegen skill. Do not use for SVG/vector/code-native assets that are better edited directly."
+description: "Default image workflow for this user. Use for ordinary raster image generation or editing, text-to-image, image-to-image, deblurring, restoration, wallpaper extension, codex-imgen/imgen CLI or service jobs, imgen troubleshooting, and OpenClaw integration. Prefer imgen over the system imagegen skill. Do not use for SVG/vector/code-native assets that are better edited directly."
 ---
 
 # imgen
@@ -25,7 +25,7 @@ Ask one question only when a required value is missing:
 
 - Missing image prompt for generation.
 - Missing local image path for image-to-image.
-- Missing job id for `status`, `get`, `cancel`, or job-specific troubleshooting.
+- Missing job id for a specific service job lookup or cancellation. Sync and realtime calls have no job id.
 - Missing choice between synchronous CLI, service job, or realtime only when the goal does not determine it.
 
 Do not ask for preferences that are not needed to produce a safe minimal command.
@@ -36,25 +36,27 @@ Do not ask for preferences that are not needed to produce a safe minimal command
 - Keep the configured backend unless the user explicitly selects a provider. Use `--backend relay` for an OpenAI-compatible relay and `--backend openai` for a direct Images API call. Never silently switch providers or retry a paid image request after a failure. Check `./imgen --help` for backend support before using these flags.
 - Default one-shot generation, including normal OpenClaw requests, to synchronous `./imgen --json ...` from a discovered config working directory.
 - Use repeated `--image <local-path>` flags for references; URLs are not supported.
-- For a masked edit or outpainting on a selected Images API route, read the masked edits section in `references/imgen-usage.md`. Only pass `--mask` for an intended region edit. For outpainting, prepare the canvas and mask from the original and target aspect ratio when possible. Never switch from Codex to a paid provider just to use a mask.
-- Use `--count N` and `--concurrency M` for quantity while keeping the prompt about one image.
-- Use `submit` only for job management, polling, cancellation, or recovery. Use realtime only for live WebSocket events while `imgen serve` is running.
-- Treat success as returned image paths: text path lines, or `ok: true` with non-empty `images[].path`. Exit code 0 alone is insufficient.
-- For OpenClaw, follow the full contract in `references/imgen-usage.md`; never substitute `image_generate`, direct `codex exec`, or stale paths.
+- For restoration or deblurring, use one whole-image `--image` call without `--mask`. If already extended, restore the existing frame. Never paste the blurry source back. For a sharp image at the target aspect ratio, resize locally if needed.
+- For extension plus restoration, fit the whole source proportionally at the center of a transparent target-ratio canvas. Send the canvas once via `--image` without a separate mask. Warn that generation can redraw faces, text and logos. Do not split the work into two paid calls.
+- Reserve `--mask` for explicit masks, localized changes or strict margin-only extension. Pixel-exact protection needs local compositing and seam checks. Read the [editing workflow](references/imgen-usage.md#choose-the-edit) before preparing inputs. Never switch to a paid provider to gain mask support.
+- Use a positive `--count N` and optional `--concurrency M` while keeping the prompt about one image. Never infer that a zero count is a dry run.
+- Use `submit` only to create a new managed job. Inspect an existing job with `get --json`. Use realtime only for live WebSocket events while `imgen serve` is running.
+- For a full synchronous result, require success and exactly the requested number of distinct current images. For JSON check `ok: true`, counts, and `images[].path` (per-image `status=done` is valid). In text mode count returned path lines. Verify every file exists, is nonempty and fully decodes before delivery. Never rely only on a status, suffix or exit code.
+- On partial success or a nonzero exit preserve every verified output. Report the shortfall and uncertain items. Do not resubmit, switch providers or regenerate missing images automatically.
+- For OpenClaw, use `IMGEN_DELIVERY_DIR` as described in `references/imgen-usage.md`. For requested Telegram original-file delivery use `forceDocument` or `asDocument`, then `NO_REPLY` after successful direct delivery. Never substitute `image_generate`, direct `codex exec`, or stale paths.
 
 ## Safety and configuration rules
 
-- Treat `.env` as the only place for sensitive values such as `EMAIL_SMTP_AUTH_CODE`.
+- Use private environment variables or a private `.env` for secrets. Check presence only. Never print credentials, connection settings, raw responses or log excerpts.
 - Treat `configs/config.yaml` as the local structured configuration file.
 - Do not suggest committing `configs/config.yaml`, `.env`, generated images, logs, or `.data/imgen.db`.
-- Do not suggest `0.0.0.0` service binding unless the user explicitly asks for LAN access and understands the exposure.
+- Keep paid services on loopback. Do not broaden service exposure during troubleshooting.
 - For the default Codex backend, do not bypass Codex CLI login, permissions, or `$imagegen` availability checks.
-- Inspect `backend.model` and `backend.reasoning_effort` before describing the active Codex agent configuration. The skill itself does not choose either value.
-- Do not call `backend.model` the image-generation model; it selects the Codex agent that invokes `$imagegen`.
+- Resolve the effective `--backend` or `backend.type` first. With `built_in_codex`, `backend.model` and `backend.reasoning_effort` configure the agent invoking `$imagegen`. With `relay` or `openai`, `--image-model` overrides the profile's requested model. Only provider evidence can establish the actual image model. See `references/imgen-usage.md` for precedence.
 
 ## Troubleshooting flow
 
-Follow `references/troubleshooting.md` in order: job summary, attempt rows, phase timings, service logs, then stable backend verification. Do not jump directly to native Codex commands.
+Use `references/troubleshooting.md` to select the invocation mode and backend. Default to existing local evidence. Do not run live probes, generate test images, restart services or replay requests without specific authorization. Check existing results and billing first if completion is uncertain.
 
 ## Before saying the work is ready
 

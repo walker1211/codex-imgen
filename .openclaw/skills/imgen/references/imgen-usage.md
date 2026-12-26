@@ -4,36 +4,73 @@ This reference is platform-neutral. OpenClaw or another local agent can use it t
 
 ## What imgen does
 
-`imgen` is a Go CLI for Codex CLI's built-in `$imagegen` workflow. It supports synchronous image generation, local asynchronous service jobs, and realtime WebSocket generation when `imgen serve` is running.
+`imgen` is a Go CLI for Codex CLI’s built-in `$imagegen` workflow and two Images API profiles. It supports synchronous image generation, local asynchronous service jobs, and realtime WebSocket generation when `imgen serve` is running.
 
 ## Optional Images API
 
-Only use a paid route selected by the user or already configured. Run `./imgen --json --backend openai --quality low --size 1024x1024 "prompt"` or `./imgen --json --backend relay --image ./ref.png "prompt"`. Both support `--image-model`. The service selects its backend at startup with `serve --backend`. Paid service modes and clients require a separate local `IMGEN_SERVICE_TOKEN`. On partial failure retain completed paths and never retry the batch automatically. Never direct an official key to a relay. Use the local environment variables in `.example.env` without displaying their values. Relay routing may substitute a model according to server policy. Report actual returned usage when available. Do not resend an uncertain request. Prompts and reference images go to the selected provider.
+Only use a paid route selected by the user or already configured for an authorized generation. Examples for separate requests include `./imgen --json --backend openai --quality low --size 1024x1024 "prompt"` or `./imgen --json --backend relay --image ./ref.png "prompt"`. Both support `--image-model`. The service selects its backend at startup with `serve --backend`. Paid service modes and clients require a separate local `IMGEN_SERVICE_TOKEN`. On partial failure retain completed paths and never retry the batch automatically. Never direct an official key to a relay. Use the variable names documented in `.example.env` with private values from the environment or `.env`. Never print them. Relay routing may substitute a model according to server policy. Report actual returned usage when available. Do not resend an uncertain request. Prompts and reference images go to the selected provider.
 
-## Masked edits and outpainting
+The API requests PNG. Valid static PNG, JPEG and WebP responses keep the original bytes and use `.png`, `.jpg` or `.webp` according to decoded format. Limits are 32 MiB and 24 million pixels per output. Validate the actual format and dimensions. If PNG is required but another valid format arrived, keep the original and convert locally to a separate PNG if appropriate. Never rename an extension or resend for format alone.
 
-Use this workflow for a requested area edit or background extension on a selected `relay` or `openai` profile. Leave normal reference-image, text-only and Codex calls unchanged. Check `./imgen --help` for `--mask`. Support is synchronous only, with one PNG input and one output. Never attach a mask as a second reference. If the user wants a mask on a backend that cannot send it, explain the limitation before changing routes.
+## Choose the edit
 
-For a supplied mask, verify the dimensions match the input PNG. Fully transparent pixels indicate the area to edit. Opaque pixels protect the rest. Black and white alone do not define transparency. For a local edit with no mask, clarify the region only if ambiguous.
+Choose one workflow per requested output. Keep the selected backend and model. Determine the desired aspect ratio and supported size from the request and provider capabilities. The examples using `--backend relay --quality high` apply only to an already selected relay and a high-quality request. They set no global defaults. Do not chain generation calls.
 
-For outpainting with a known target ratio, prepare the files yourself. Preserve the entire source, fit it inside the canvas without cropping, and keep the added margins transparent. When only a resize is needed, resize locally. For example, with ImageMagick 7 and an opaque source, set `src` to the original file and `size` to supported canvas dimensions such as `1536x1024`. Use a private temporary directory and stop on preparation errors.
+| User goal | Action |
+| --- | --- |
+| Already sharp, correct aspect ratio, only dimensions differ | Resize locally, preserving aspect ratio. If dimensions also match, no processing is needed. |
+| Sharpen or deblur, including an already extended wallpaper | Use one whole-image `--image` edit of the current frame without `--mask`. Do not extend again or paste the blurry original back. |
+| Fit the entire image to a different aspect ratio and improve detail | Center it on a transparent canvas and request both extension and restoration in one whole-image edit. |
+| Explicit mask, local change or strict preservation with only new margins filled | Use a separate alpha mask on a supported route. Composite protected pixels locally where exact preservation matters. |
+
+Whole-image edits may redraw faces, lettering and logos. Warn the user about this tradeoff. Inspect those details, framing and joins before delivery. If exact pixels and deblurring are requested for the same area, clarify which takes priority. Preserving the full composition alone does not require a mask.
+
+### Whole-image restoration
+
+For an existing frame, use the original or already extended file directly. The configured route remains in effect.
+
+```bash
+./imgen --json --image "$src" "Restore fine details and reduce blur across the full frame. Preserve composition, identity, text and logos. Avoid halos and invented details."
+```
+
+### Prepare a canvas when the aspect ratio changes
+
+Set `src` to the input and `size` to the chosen target dimensions in `WIDTHxHEIGHT` form. With ImageMagick 7, fit the entire oriented frame proportionally, without cropping or stretching. Use a private temporary directory. Record the fitted rectangle for any strict compositing. If original pixels must remain exact, choose a canvas large enough to fit the unscaled frame and omit `-resize "$size"`.
 
 ```bash
 work=$(mktemp -d) || exit 1
 magick "$src" -auto-orient -resize "$size" -gravity center -background none \
   -extent "$size" -strip "PNG32:$work/canvas.png" || exit 1
+```
+
+For extension and restoration, pass only this canvas. Its transparent margins guide composition. They do not create a separate API mask. The following example uses a selected relay.
+
+```bash
+./imgen --json --backend relay --quality high --size "$size" --image "$work/canvas.png" \
+  "Fill the transparent margins with matching scenery and restore detail across the whole image. Keep the full composition, identity, text and logos intact."
+```
+
+Do not paste the unenhanced center back or run a second restoration pass. Preserve the returned file and verify its actual dimensions even when a size was requested.
+
+### Masked edits and strict margin-only extension
+
+Use this alternative only for a requested mask, a defined local edit or strict protection. Check `./imgen --help` for `--mask`. It requires synchronous `relay` or `openai`, one input PNG, one same-size mask PNG and one output. Never attach the mask as another reference. If unsupported, explain the limitation and keep the existing route.
+
+Use a fully transparent area for edits and opaque pixels for protection. Check the mask dimensions and alpha channel. A grayscale image without transparency is insufficient. For local edits, match the mask to the selected area and clarify an ambiguous boundary. For margin-only extension, prepare the canvas above and skip the whole-image generation example. With an opaque original, a matching mask can be derived from the canvas alpha.
+
+```bash
 magick "$work/canvas.png" -channel RGB -evaluate set 100% +channel \
   -strip "PNG32:$work/mask.png" || exit 1
 ```
 
-Check that only the intended margins are transparent. If the source already has transparent holes, use an opaque rectangle matching the placed source as the protected region. Use the selected provider and the user's output requirements. This example uses a relay.
+If the source contains transparent holes, protect the entire placed rectangle in the mask instead. Confirm that only the intended margins are transparent before submitting. The following example uses a selected relay.
 
 ```bash
-./imgen --json --backend relay --size "$size" --image "$work/canvas.png" \
-  --mask "$work/mask.png" "Fill only the transparent margins with matching scenery. Keep the entire original frame, scale and perspective."
+./imgen --json --backend relay --quality high --size "$size" --image "$work/canvas.png" \
+  --mask "$work/mask.png" "Fill only the transparent margins with matching scenery. Preserve the original frame, scale and perspective."
 ```
 
-Inspect the returned file, dimensions, framing and joins. When the original must remain exact, composite the original at its original placement on the returned canvas and feather only the seams. Preserve any paid output, clean up temporary inputs, and never resend automatically.
+A mask cannot guarantee pixel fidelity. For strict preservation, align the generated background to the prepared canvas, composite the protected source locally at its recorded placement and verify those pixels and the joins. Keep any feathering outside the protected region. Keep the paid output and clean up only temporary inputs after verification.
 
 ## Required local setup
 
@@ -45,8 +82,8 @@ Inspect the returned file, dimensions, framing and joins. When the original must
 From a fresh repository checkout:
 
 ```bash
-cp configs/config.example.yaml configs/config.yaml
-cp .example.env .env
+test -e configs/config.yaml || cp configs/config.example.yaml configs/config.yaml
+test -e .env || cp .example.env .env
 bash ./build.sh
 ./imgen --help
 ```
@@ -90,7 +127,11 @@ Use this default path when the caller wants image paths directly. Normal one-sho
 ./imgen --count 4 --concurrency 2 --json "五更琉璃，穿着女仆装在咖啡馆"
 ```
 
-Default text mode prints one image path per completed image, one path per line. `--json` prints structured output; treat success as `ok: true` plus non-empty `images[].path` values for the expected completed images. An exit code of 0 without image paths is not enough to declare generation successful.
+### Validate results
+
+In text mode expect one path per completed image and a successful exit. For JSON, require `ok: true`, completed status, matching requested count and completed count, no failures and one successful `images[].path` per requested index. Each returned path must be distinct, belong to this request and point to a readable, nonempty regular file that fully decodes locally. Inspect format, dimensions and any user constraints. A filename or readable header alone cannot establish integrity.
+
+Inspect stdout even on nonzero exit. In particular a paid batch can return `partial_success`, `ok: false` and valid `done` entries along with failed or cancelled items. Preserve and report verified results by index, missing items and unknown outcomes separately. Do not resend any part of the request automatically.
 
 For multi-candidate generation, use `--count` / `--concurrency` for quantity. Keep the prompt phrased as a single-image request, such as `生成 1 张...` or `单图`; do not also ask for `生成 N 张` or `输出 N 张不同构图` inside the prompt.
 
@@ -106,21 +147,13 @@ Use local file paths with repeated `--image` flags:
 
 Current image input is local file paths only. Do not pass image URLs.
 
-## Native backend verification
+## Codex compatibility
 
-Prefer `./imgen --json ...` as the stable local contract. It verifies the same backend path that OpenClaw should call and returns image paths in a known shape.
-
-Direct native Codex CLI verification is only a human diagnostic path when explicitly requested and when the available executable supports `exec --json`; it is not an OpenClaw fallback. For OpenClaw image requests, do not call `codex exec --json -- '$imagegen ...'` directly. Use the discovered repo/config root with `./imgen --json ...` instead.
-
-If a human explicitly requests native Codex CLI diagnostics, keep the `--` separator before the prompt.
-
-`ccs codex` is not automatically compatible with `imgen`. Current `imgen` invokes `<backend.command> exec --json ...`; if `ccs codex exec --json` reports `unknown option '--json'`, do not use it as the backend command and do not treat `ccs codex '$imagegen ...'` exit code 0 as image-generation success. Use `./imgen --json` or service mode as the caller contract, and report that the native ccs wrapper lacks the required `exec --json` interface unless the project adds a dedicated adapter.
-
-Native Codex output is successful only when it exposes an image path that `imgen` can parse, such as `Saved to: file://...`, or when a `thread.started` event lets `imgen` discover files under `~/.codex/generated_images/<thread_id>`. Otherwise `imgen` reports `image path not found in codex output`.
+The configured `backend.command` must be one executable supporting `exec --json`. A wrapper such as `ccs codex` lacking that interface is incompatible. Inspect local help only. An exit code of zero, an agent message or a `Saved to` URI alone cannot prove delivery. Use the validated `imgen` result for consumers. See `troubleshooting.md` for thread discovery and recovery. No native or paid image probes are part of diagnosis.
 
 ## Service mode
 
-Use service mode only when the caller needs server-side job management, polling, cancellation, recovery, job-scoped notifications, or realtime WebSocket streaming. It is not required for normal synchronous CLI generation.
+Use service mode for managed jobs, job notifications or realtime streaming. Starting or restarting the service and submitting or cancelling jobs are separate actions. Use only those the user requested.
 
 Start the local service in the foreground:
 
@@ -149,7 +182,7 @@ Submit and inspect jobs:
 ./imgen cancel <job-id>
 ```
 
-`submit --json` returns a job id and status, not final image paths. Poll `get --json <job-id>` until the job is complete, then read final paths from `images[].path`.
+`submit --json` creates a job and returns a job id and status. To inspect it, poll `get --json <job-id>` with backoff and a bounded wait. Stop at `completed`, `partial_success`, `failed` or `cancelled`. A successful lookup (`ok: true`) can still describe a failed job. Compare the server's effective count with the original request and validate each returned image as above. Report any cap or shortfall. Keep the job id if the wait expires. Never submit again to resume polling.
 
 The service also exposes `/ws?job_id=<job-id>` for job-scoped WebSocket events.
 
@@ -169,38 +202,38 @@ item.failed
 session.completed or session.failed
 ```
 
-Read generated local file paths from `image.completed` events. For job management, polling, cancellation, or recovery, use submit/service jobs instead of realtime WebSocket.
+Validate each `image.completed` path locally. Match item IDs, image indexes and requested counts against terminal events. A disconnect leaves unconfirmed items unknown. Never replay the start frame automatically.
 
 ## Configuration boundaries
 
-Use these files:
+Configuration files include
 
 - `configs/config.example.yaml` — committed structured config template.
 - `configs/config.yaml` — local structured config, not committed.
 - `.example.env` — committed secret template.
 - `.env` — local secret values, not committed.
 
-Important config fields:
+Relevant settings include
 
-- `server.listen` controls service binding. Use `127.0.0.1:18080` for local-only access.
+- `server.listen` controls service binding. Keep paid services on loopback.
 - `storage.data_dir` and `storage.sqlite_path` control service data and SQLite paths.
-- `scheduler.global_max_concurrency` controls the serve-mode backend generation queue shared by async submit and WebSocket realtime; `scheduler.max_count_per_job` controls the per-job image count cap.
+- `scheduler.global_max_concurrency` controls the service queue shared by submit jobs and realtime sessions. A submit job also uses the requested concurrency or `scheduler.default_job_concurrency`, capped by `scheduler.max_job_concurrency` and the effective image count. `scheduler.max_count_per_job` caps that count. Synchronous CLI runs independently.
 - `backend.command` defaults to `codex` and must be a single executable that accepts `exec --json`.
 - `backend.model` selects the Codex agent that invokes `$imagegen`; it is passed with `--model` when set and otherwise inherits the backend default. Do not describe it as the image-generation model.
 - `backend.reasoning_effort` is passed per invocation as `--config model_reasoning_effort=...`; when empty, imgen inherits the Codex CLI configuration. Supported levels depend on `backend.model`, and the skill does not set this value.
 - `backend.cwd` is passed to Codex CLI as `--cd` when set.
-- `backend.delivery_dir` copies generated images to a caller-visible delivery directory before returning `images[].path`; OpenClaw Telegram can also set `IMGEN_DELIVERY_DIR` per process.
+- `IMGEN_DELIVERY_DIR` overrides `backend.delivery_dir` in the generating process. Codex can copy to this directory. API profiles write directly there or to the data directory’s `images/` folder.
 - `backend.prompt.prefix` normally remains `$imagegen` and is prepended to the prompt text.
 - `email.enabled` enables maintenance failure email notification.
 - `.env` key `EMAIL_SMTP_AUTH_CODE` supplies SMTP auth when email is enabled.
 
-To confirm the current backend and model, inspect the local config from the discovered repo/config root:
+### Determine the model
 
-```bash
-grep -nE '^[[:space:]]*(command|model|reasoning_effort|cwd|prefix):' configs/config.yaml
-```
+Check the exact synchronous command or the running service's startup options and configuration. The client does not choose the service backend. A nonempty `--backend` overrides `backend.type` in `configs/config.yaml` (default `built_in_codex`). Read only the relevant keys with a YAML parser. Inspect the selected profile rather than matching every key named `model`.
 
-If `configs/config.yaml` is unavailable, do not invent a model or effort level. Say they depend on the local backend settings and the configured Codex CLI defaults.
+- For `built_in_codex`, agent and reasoning settings above apply only to the Codex agent. The image model and tool quality cannot be inferred from those settings, token counts or output size.
+- For `relay` and `openai`, `--image-model`, `--quality` and `--size` override corresponding values in `backend.relay` or `backend.openai` for that run or service instance. These are request parameters. Routing can change the model. `images[].usage` contains optional token counters only.
+- Report the actual model only if existing authoritative provider records for the same request identify it. Otherwise mark it unknown. Without the active config or startup options, label documented defaults as defaults and leave the active selection unconfirmed.
 
 ## OpenClaw calling contract
 
@@ -217,6 +250,7 @@ Expected synchronous JSON result:
 ```json
 {
   "ok": true,
+  "status": "completed",
   "count": 1,
   "completed": 1,
   "failed": 0,
@@ -226,21 +260,21 @@ Expected synchronous JSON result:
 }
 ```
 
-Treat the call as successful only when `ok` is true and every expected completed image has a non-empty, existing `path`. Per-image `status: "done"` is valid; do not require `completed`.
+Apply the full result checks above before delivery. Per-image `status: "done"` is valid.
 
 ### Telegram delivery
 
-- Send each exact returned `path` or `filePath` to the current/original chat with OpenClaw's `message` tool.
+- When authorized, send each verified returned `path` to the current/original chat with OpenClaw’s `message` tool.
 - Set `forceDocument: true` or `asDocument: true` for PNG wallpapers or other original-quality files.
-- After direct delivery, reply only `NO_REPLY`. If `message` is unavailable, return one `MEDIA:/absolute/path` line per image.
-- For distinct themes, run independent `--count 1 --concurrency 1` commands concurrently when supported, poll every background session, and deliver each successful path immediately. Do not make later retries block earlier results.
+- After complete direct delivery, reply only `NO_REPLY`. For partial results, report missing items in the authorized flow. If `message` is unavailable, return one `MEDIA:/absolute/path` line per verified image.
+- For distinct themes, run independent `--count 1 --concurrency 1` commands concurrently when supported, poll every background session, and deliver each successful path immediately. Do not retry failed items automatically.
 - Keep delivery in the same user-visible flow; do not rely on heartbeat or async process-completion messages.
 
 Do not call `image_generate`, fall back to direct `codex exec`, or reuse old paths unless the user explicitly requested existing files.
 
 ### Service and realtime routes
 
-- Use `submit --json` only for server-side job management, polling, cancellation, or recovery. It returns a job id; poll `get --json <job-id>` or `/ws?job_id=<job-id>` for final paths.
+- Use `submit --json` only to create a new managed job. Inspect existing jobs with `get --json <job-id>` or `/ws?job_id=<job-id>`.
 - Use `/v1/realtime/generate/ws` only when `imgen serve` is running and live per-item events are required. Read paths from `image.completed`; realtime creates neither submit jobs nor store rows.
 
 Do not assume public network binding, broad filesystem scans, ccs compatibility, secrets in prompts, or a known repository root.
