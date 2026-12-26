@@ -517,3 +517,71 @@ func TestCodexPreservesEditedPrivateSnapshot(t *testing.T) {
 		t.Fatal("modified the input")
 	}
 }
+
+func TestQueuedReferenceRewriteBeforeFirstRead(t *testing.T) {
+	gray := func(value byte) []byte {
+		img := image.NewGray(image.Rect(0, 0, 1, 1))
+		img.Pix[0] = value
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	first, other := gray(33), gray(44)
+	if len(first) != len(other) || bytes.Equal(first, other) {
+		t.Fatal("expected different images with the same size")
+	}
+	for _, mode := range []string{"api", "codex"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "ref.png")
+			if err := os.WriteFile(path, first, 0600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			var gen Generator
+			if mode == "api" {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"b64_json": first}}})
+				}))
+				defer srv.Close()
+				gen, err = NewImagesAPI(srv.URL, "test", config.ImageOptions{Model: "test"}, t.TempDir(), dir, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				gen = BuiltinCodex{CodexHome: t.TempDir(), Runner: commandRunnerFunc(func(context.Context, codex.Request) (codex.RunResult, error) {
+					calls.Add(1)
+					return codex.RunResult{}, errors.New("unexpected launch")
+				})}
+			}
+			gen = NewQueuedGenerator(gen, 1)
+			ctx, release := WithDeliveryBatch(t.Context())
+			defer release()
+			req := GenerateRequest{Images: []string{path}, Prompt: "fixture"}
+			if err := ProtectBatchInputs(ctx, gen, req.Images); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, other, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Stat(path)
+			if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatal("test requires unchanged identity and modification time")
+			}
+			got, err := gen.Generate(ctx, req)
+			if err == nil || Retryable(err) || calls.Load() != 0 || got != (GenerateResult{}) || !matchesFile(path, other) {
+				t.Fatal("rewritten reference was sent, retryable or modified")
+			}
+		})
+	}
+}

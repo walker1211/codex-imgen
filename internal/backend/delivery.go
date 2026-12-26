@@ -29,7 +29,6 @@ type pinnedReference struct {
 	mu                    sync.Mutex
 	digest                string
 	snapshot, snapshotDir os.FileInfo
-	snapshotDigest        string
 	tempDir               string
 }
 
@@ -117,7 +116,7 @@ func (b *deliveryBatch) pin(ctx context.Context, path string, root *os.Root) err
 		stat, open = root.Stat, root.Open
 	}
 	info, err := stat(path)
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxImageBytes {
 		return errors.New("invalid reference")
 	}
 	b.mu.Lock()
@@ -138,7 +137,17 @@ func (b *deliveryBatch) pin(ctx context.Context, path string, root *os.Root) err
 		<-referenceSlots
 		return err
 	}
-	b.references[path] = &pinnedReference{file: f, info: info}
+	// The descriptor protects identity, but the same file can be rewritten
+	// in place before the first worker runs. Record its content at admission.
+	ref := &pinnedReference{file: f, info: info}
+	n, digest, err := files.CopySnapshot(io.Discard, snapshotReader{ctx, io.NewSectionReader(f, 0, info.Size())})
+	if err != nil || n != info.Size() || !ref.unchanged() || ctx.Err() != nil {
+		_ = f.Close()
+		<-referenceSlots
+		return errors.New("cannot verify reference")
+	}
+	ref.digest = digest
+	b.references[path] = ref
 	return nil
 }
 
@@ -233,7 +242,7 @@ func (ref *pinnedReference) codexInput(ctx context.Context) (string, error) {
 	}
 	if ref.snapshot != nil {
 		path := filepath.Join(ref.tempDir, ref.snapshot.Name())
-		if !sameDirectory(ref.tempDir, ref.snapshotDir) || !files.MatchesSnapshot(path, ref.snapshot, ref.snapshotDigest) {
+		if !sameDirectory(ref.tempDir, ref.snapshotDir) || !files.MatchesSnapshot(path, ref.snapshot, ref.digest) {
 			return "", errors.New("input snapshot changed")
 		}
 		return path, nil
@@ -257,12 +266,12 @@ func (ref *pinnedReference) codexInput(ctx context.Context) (string, error) {
 	}
 	n, digest, copyErr := files.CopySnapshot(f, snapshotReader{ctx, io.NewSectionReader(ref.file, 0, ref.info.Size())})
 	info, statErr := f.Stat()
-	if err := errors.Join(copyErr, statErr, f.Close(), ctx.Err()); err != nil || n != ref.info.Size() || !ref.unchanged() {
+	if err := errors.Join(copyErr, statErr, f.Close(), ctx.Err()); err != nil || n != ref.info.Size() || digest != ref.digest || !ref.unchanged() {
 		files.RemoveFrom(dir, dirInfo, info, digest)
 		removeSnapshotDir(dir, dirInfo)
 		return "", errors.New("reference copy failed")
 	}
-	ref.tempDir, ref.snapshotDir, ref.snapshot, ref.snapshotDigest = dir, dirInfo, info, digest
+	ref.tempDir, ref.snapshotDir, ref.snapshot = dir, dirInfo, info
 	return path, nil
 }
 
@@ -281,7 +290,7 @@ func (r snapshotReader) Read(p []byte) (int, error) {
 func (ref *pinnedReference) close() {
 	_ = ref.file.Close()
 	if ref.snapshot != nil {
-		files.RemoveFrom(ref.tempDir, ref.snapshotDir, ref.snapshot, ref.snapshotDigest)
+		files.RemoveFrom(ref.tempDir, ref.snapshotDir, ref.snapshot, ref.digest)
 		removeSnapshotDir(ref.tempDir, ref.snapshotDir)
 	}
 }
