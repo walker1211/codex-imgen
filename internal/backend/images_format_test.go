@@ -19,6 +19,7 @@ import (
 
 	"github.com/walker1211/codex-imgen/internal/config"
 	"github.com/walker1211/codex-imgen/internal/files"
+	"github.com/walker1211/codex-imgen/internal/parser"
 )
 
 func TestImagesAPIRequestedFormatDiffers(t *testing.T) {
@@ -67,7 +68,7 @@ func TestImagesAPIRequestedFormatDiffers(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			dir := t.TempDir()
+			dir := filepath.Join(t.TempDir(), "输出 #100%")
 			g, err := NewImagesAPI(server.URL, "test-only", config.ImageOptions{Model: "m"}, dir, "", 0)
 			if err != nil {
 				t.Fatal(err)
@@ -83,7 +84,8 @@ func TestImagesAPIRequestedFormatDiffers(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || filepath.Ext(got.Path) != tc.ext || !strings.HasSuffix(got.URI, tc.ext) || len(entries) != 1 || got.Usage == nil || got.Usage.TotalTokens != 7 {
+			parsed, parseErr := parser.ExtractImageResult("Saved to: "+got.URI, "")
+			if err != nil || parseErr != nil || parsed.Path != got.Path || filepath.Ext(got.Path) != tc.ext || len(entries) != 1 || got.Usage == nil || got.Usage.TotalTokens != 7 {
 				t.Fatal("incorrect output format or usage")
 			}
 			if _, _, managed := files.ParseCodexDelivery(filepath.Base(got.Path)); managed || !files.ValidImageFile(got.Path) || !strings.HasSuffix(got.Path, "-"+imageDigest(tc.data)+tc.ext) {

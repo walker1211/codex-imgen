@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -183,7 +182,7 @@ func (b BuiltinCodex) Generate(ctx context.Context, req GenerateRequest) (Genera
 			return GenerateResult{}, fmt.Errorf("%w: codex source cleanup failed", ErrNoRetry)
 		}
 	}
-	return GenerateResult{Path: path, URI: (&url.URL{Scheme: "file", Path: path}).String(), MIME: mime}, nil
+	return GenerateResult{Path: path, URI: parser.FileURI(path), MIME: mime}, nil
 }
 
 func codexEnvironment() []string {

@@ -23,6 +23,7 @@ import (
 
 	"github.com/walker1211/codex-imgen/internal/config"
 	"github.com/walker1211/codex-imgen/internal/files"
+	"github.com/walker1211/codex-imgen/internal/parser"
 	"github.com/walker1211/codex-imgen/internal/result"
 )
 
@@ -212,7 +213,7 @@ func (g *ImagesAPI) Generate(ctx context.Context, req GenerateRequest) (Generate
 	if err != nil {
 		return GenerateResult{}, fmt.Errorf("%w: cannot save image", ErrImagesAPI)
 	}
-	return GenerateResult{Path: path, URI: (&url.URL{Scheme: "file", Path: path}).String(), Usage: response.Usage.value}, nil
+	return GenerateResult{Path: path, URI: parser.FileURI(path), Usage: response.Usage.value}, nil
 }
 
 func transportError(ctx context.Context, err error) error {

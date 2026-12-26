@@ -3,7 +3,6 @@ package parser
 import (
 	"encoding/json"
 	"errors"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,12 +38,11 @@ func ExtractImageResult(output string, codexHome string) (ImageResult, error) {
 			value = lines[i+1]
 		}
 		uri := strings.TrimSpace(value)
-		u, err := url.Parse(uri)
-		if err != nil || !strings.HasPrefix(uri, "file://") || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-			!filepath.IsAbs(u.Path) || filepath.Clean(u.Path) != u.Path || (saved.Path != "" && saved.Path != u.Path) {
+		path, ok := localFilePath(uri)
+		if !ok || (saved.Path != "" && !sameLocalPath(saved.Path, path)) {
 			return ImageResult{}, ErrImagePathNotFound
 		}
-		saved = ImageResult{URI: uri, Path: u.Path}
+		saved = ImageResult{URI: uri, Path: path}
 	}
 	if codexHome == "" && saved.Path != "" {
 		return saved, nil
@@ -56,7 +54,7 @@ func ExtractImageResult(output string, codexHome string) (ImageResult, error) {
 		return ImageResult{}, ErrImagePathNotFound
 	}
 	dir := filepath.Join(codexHome, "generated_images", thread)
-	if saved.Path != "" && filepath.Dir(saved.Path) != dir {
+	if saved.Path != "" && !sameLocalPath(filepath.Dir(saved.Path), dir) {
 		return ImageResult{}, ErrImagePathNotFound
 	}
 	entries, err := os.ReadDir(dir)
@@ -69,10 +67,10 @@ func ExtractImageResult(output string, codexHome string) (ImageResult, error) {
 		return ImageResult{}, ErrImagePathNotFound
 	}
 	path := filepath.Join(dir, entries[0].Name())
-	if saved.Path != "" && saved.Path != path {
+	if saved.Path != "" && !sameLocalPath(saved.Path, path) {
 		return ImageResult{}, ErrImagePathNotFound
 	}
-	return ImageResult{Path: path, URI: (&url.URL{Scheme: "file", Path: path}).String()}, nil
+	return ImageResult{Path: path, URI: FileURI(path)}, nil
 }
 
 func validThread(thread string) bool {

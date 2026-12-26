@@ -17,6 +17,7 @@ import (
 
 	"github.com/walker1211/codex-imgen/internal/codex"
 	"github.com/walker1211/codex-imgen/internal/files"
+	"github.com/walker1211/codex-imgen/internal/parser"
 )
 
 func fakeImageRunner(t *testing.T, thread string, data []byte) commandRunnerFunc {
@@ -189,7 +190,7 @@ func TestBuiltinCodexGenerateDeliveryAndCleanup(t *testing.T) {
 			case "URI only":
 				b.Runner = commandRunnerFunc(func(context.Context, codex.Request) (codex.RunResult, error) {
 					writeSourceImage(t, home, "current", "ig_test.png", string(data))
-					return codex.RunResult{Stdout: "Saved to: file://" + source + "\n", Stderr: "private"}, nil
+					return codex.RunResult{Stdout: "Saved to: " + parser.FileURI(source) + "\n", Stderr: "private"}, nil
 				})
 			}
 			got, err := b.Generate(t.Context(), GenerateRequest{RecordPhase: func(phase string, _ time.Time, _ string) {
@@ -210,7 +211,7 @@ func TestBuiltinCodexGenerateDeliveryAndCleanup(t *testing.T) {
 					}
 				}
 			}})
-			if err != nil || got.RawOutput != "" || !matchesFile(got.Path, data) || got.URI != "file://"+got.Path {
+			if err != nil || got.RawOutput != "" || !matchesFile(got.Path, data) || got.URI != parser.FileURI(got.Path) {
 				t.Fatalf("invalid delivery: %v", err)
 			}
 			if mode == "no delivery" {
@@ -254,7 +255,7 @@ func TestBuiltinCodexRejectsUnsafeSavedTo(t *testing.T) {
 		}
 		b := BuiltinCodex{CodexHome: home, DeliveryDir: t.TempDir(), CleanupSourceThreadDir: true,
 			Runner: commandRunnerFunc(func(context.Context, codex.Request) (codex.RunResult, error) {
-				return codex.RunResult{Stdout: "Saved to: file://" + path}, nil
+				return codex.RunResult{Stdout: "Saved to: " + parser.FileURI(path)}, nil
 			})}
 		if _, err := b.Generate(t.Context(), GenerateRequest{}); err == nil || Retryable(err) || !matchesFile(path, raw) {
 			t.Fatal("unsafe source accepted, replayable or removed")

@@ -9,31 +9,34 @@ import (
 )
 
 func TestExtractImageResultFromInlineSavedTo(t *testing.T) {
-	output := "Saved to: file:///Users/demo/.codex/generated/image.png\n"
+	path := filepath.Join(t.TempDir(), "image.png")
+	uri := FileURI(path)
+	output := "Saved to: " + uri + "\n"
 
 	result, err := ExtractImageResult(output, "")
 	if err != nil {
 		t.Fatalf("ExtractImageResult returned error: %v", err)
 	}
 
-	if result.URI != "file:///Users/demo/.codex/generated/image.png" {
+	if result.URI != uri {
 		t.Fatalf("URI = %q", result.URI)
 	}
 
-	if result.Path != "/Users/demo/.codex/generated/image.png" {
+	if result.Path != path {
 		t.Fatalf("Path = %q", result.Path)
 	}
 }
 
 func TestExtractImageResultFromNextLineSavedTo(t *testing.T) {
-	output := "Saved to:\nfile:///Users/demo/.codex/generated/dragon.png\n"
+	path := filepath.Join(t.TempDir(), "dragon.png")
+	output := "Saved to:\n" + FileURI(path) + "\n"
 
 	result, err := ExtractImageResult(output, "")
 	if err != nil {
 		t.Fatalf("ExtractImageResult returned error: %v", err)
 	}
 
-	if result.Path != "/Users/demo/.codex/generated/dragon.png" {
+	if result.Path != path {
 		t.Fatalf("Path = %q", result.Path)
 	}
 }
