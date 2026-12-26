@@ -181,7 +181,7 @@ func (s *interruptedWrite) UpdateJobStatus(ctx context.Context, id, status strin
 	}
 	return err
 }
-func (s *interruptedWrite) FinishImageAttempt(ctx context.Context, id string, index, attempt int, status string, when time.Time, path, uri, reason, stdout, stderr string) error {
+func (s *interruptedWrite) FinishImageAttempt(ctx context.Context, id string, index, attempt int, status string, when time.Time, path, uri, reason, stdout, stderr string, usage *store.UsageReceipt) error {
 	s.finishes++
 	if s.mode == "save" && s.finishes <= 4 {
 		return errors.New("transient save")
@@ -199,7 +199,7 @@ func (s *interruptedWrite) FinishImageAttempt(ctx context.Context, id string, in
 	if s.mode == "missing" {
 		return store.ErrNotFound
 	}
-	err := s.Store.FinishImageAttempt(ctx, id, index, attempt, status, when, path, uri, reason, stdout, stderr)
+	err := s.Store.FinishImageAttempt(ctx, id, index, attempt, status, when, path, uri, reason, stdout, stderr, usage)
 	if err == nil && s.mode == "ambiguous" {
 		return errors.New("lost commit acknowledgement")
 	}
@@ -421,10 +421,10 @@ func (s *cancelDuringWrite) StartImageRun(ctx context.Context, id string, index 
 	return s.Store.StartImageRun(ctx, id, index, at)
 }
 
-func (s *cancelDuringWrite) FinishImageAttempt(ctx context.Context, id string, index, attempt int, status string, at time.Time, path, uri, msg, stdout, stderr string) error {
+func (s *cancelDuringWrite) FinishImageAttempt(ctx context.Context, id string, index, attempt int, status string, at time.Time, path, uri, msg, stdout, stderr string, usage *store.UsageReceipt) error {
 	if (s.phase == "save" || s.phase == "saved") && status == "done" {
 		if s.phase == "saved" {
-			if err := s.Store.FinishImageAttempt(ctx, id, index, attempt, status, at, path, uri, msg, stdout, stderr); err != nil {
+			if err := s.Store.FinishImageAttempt(ctx, id, index, attempt, status, at, path, uri, msg, stdout, stderr, usage); err != nil {
 				return err
 			}
 		}
@@ -432,7 +432,7 @@ func (s *cancelDuringWrite) FinishImageAttempt(ctx context.Context, id string, i
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return s.Store.FinishImageAttempt(ctx, id, index, attempt, status, at, path, uri, msg, stdout, stderr)
+	return s.Store.FinishImageAttempt(ctx, id, index, attempt, status, at, path, uri, msg, stdout, stderr, usage)
 }
 
 func (s *cancelDuringWrite) CancelJob(ctx context.Context, id string) error {

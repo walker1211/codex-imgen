@@ -39,6 +39,7 @@ type phaseGenerator struct{}
 func (g *phaseGenerator) Generate(ctx context.Context, req backend.GenerateRequest) (backend.GenerateResult, error) {
 	req.RecordPhase("process.started", time.Unix(100, 100_000_000), "")
 	req.RecordPhase("stdout.turn_started", time.Unix(100, 250_000_000), "")
+	req.RecordPhase(store.UsagePhase, time.Unix(100, 300_000_000), `{"total_tokens":123}`)
 	return backend.GenerateResult{Path: "/tmp/phase.png", URI: "file:///tmp/phase.png", RawOutput: "phase output"}, nil
 }
 
@@ -54,7 +55,7 @@ type attemptFinishFailStore struct {
 	*store.Store
 }
 
-func (s attemptFinishFailStore) FinishImageAttempt(ctx context.Context, jobID string, imageIndex int, attempt int, status string, finishedAt time.Time, path string, uri string, lastError string, rawOutput string, finalMessage string) error {
+func (s attemptFinishFailStore) FinishImageAttempt(ctx context.Context, jobID string, imageIndex int, attempt int, status string, finishedAt time.Time, path string, uri string, lastError string, rawOutput string, finalMessage string, usage *store.UsageReceipt) error {
 	// Model a permanently missing attempt. Transient writes must be retried.
 	return store.ErrNotFound
 }
@@ -266,13 +267,19 @@ func TestServiceRecordsAttemptPhases(t *testing.T) {
 	defer s.Close()
 
 	now := time.Unix(100, 0)
-	svc := Service{Store: s, Generator: &phaseGenerator{}, PromptPrefix: "$imagegen", Now: func() time.Time { return now }}
+	pub := &capturePublisher{}
+	svc := Service{Store: s, Generator: &phaseGenerator{}, Publisher: pub, PromptPrefix: "$imagegen", Now: func() time.Time { return now }}
 	created, err := svc.CreateJob(api.CreateJobRequest{Prompt: "draw a dragon", Count: 1, Concurrency: 1})
 	if err != nil {
 		t.Fatalf("CreateJob returned error: %v", err)
 	}
 	waitForJobStatus(t, &svc, created.JobID, "completed")
 
+	got, err := svc.GetJob(created.JobID)
+	event := waitForJobEvent(t, pub, created.JobID, "image.completed")
+	if err != nil || len(got.Images) != 1 || got.Images[0].Usage != nil || strings.Contains(string(event.Payload), `"usage"`) {
+		t.Fatal("a diagnostic phase supplied an unverified usage receipt")
+	}
 	phases, err := s.ListImageAttemptPhases(context.Background(), created.JobID)
 	if err != nil {
 		t.Fatalf("ListImageAttemptPhases returned error: %v", err)

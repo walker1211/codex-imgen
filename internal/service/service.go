@@ -35,7 +35,7 @@ type JobStore interface {
 	StartImageRun(context.Context, string, int, time.Time) error
 	UpdateImageStatus(context.Context, string, int, string) error
 	StartImageAttempt(context.Context, string, int, int, time.Time) error
-	FinishImageAttempt(context.Context, string, int, int, string, time.Time, string, string, string, string, string) error
+	FinishImageAttempt(context.Context, string, int, int, string, time.Time, string, string, string, string, string, *store.UsageReceipt) error
 	RecordImageAttemptPhase(context.Context, string, int, int, string, time.Time, int64, string) error
 }
 
@@ -429,6 +429,9 @@ func (s *Service) runJobImage(ctx context.Context, job store.Job, active *active
 			ImageIndex:   index,
 			Attempt:      attempt,
 			RecordPhase: func(phase string, occurredAt time.Time, detail string) {
+				if phase == store.UsagePhase {
+					return // only a committed image can supply accounting data
+				}
 				s.recordImageAttemptPhase(job.JobID, index, attempt, attemptStarted, phase, occurredAt, detail)
 			},
 		})
@@ -439,14 +442,10 @@ func (s *Service) runJobImage(ctx context.Context, job store.Job, active *active
 				s.finishCancelledImageAttempt(job.JobID, index, attempt, finishedAt, tailString(ctx.Err().Error(), 2000))
 				return
 			}
-			if err := s.saveGeneratedImage(ctx, job.JobID, index, attempt, finishedAt, generated); err != nil {
+			if err := s.saveGeneratedImage(ctx, job.JobID, index, attempt, attemptStarted, finishedAt, generated); err != nil {
 				backend.PreserveDeliveries(ctx)
 				s.finishImageError(ctx, job.JobID, index)
 				return
-			}
-			if generated.Usage != nil {
-				detail, _ := json.Marshal(generated.Usage)
-				s.recordImageAttemptPhase(job.JobID, index, attempt, attemptStarted, store.UsagePhase, finishedAt, string(detail))
 			}
 			logutil.Printf("image attempt succeeded job_id=%s image_index=%d attempt=%d path=%s", job.JobID, index, attempt, generated.Path)
 			logutil.Printf("image completed job_id=%s image_index=%d path=%s", job.JobID, index, generated.Path)
@@ -486,14 +485,22 @@ func (s *Service) runJobImage(ctx context.Context, job store.Job, active *active
 	s.finishImageError(ctx, job.JobID, index)
 }
 
-func (s *Service) saveGeneratedImage(ctx context.Context, id string, index, attempt int, finishedAt time.Time, generated backend.GenerateResult) error {
+func (s *Service) saveGeneratedImage(ctx context.Context, id string, index, attempt int, startedAt, finishedAt time.Time, generated backend.GenerateResult) error {
+	var usage *store.UsageReceipt
+	if generated.Usage != nil {
+		detail, err := json.Marshal(generated.Usage)
+		if err != nil {
+			return err
+		}
+		usage = &store.UsageReceipt{Detail: string(detail), ElapsedMS: max(int64(0), finishedAt.Sub(startedAt).Milliseconds())}
+	}
 	retrying := false
 	return s.retryStorage(ctx, func() error {
 		if retrying && !files.ValidImageFile(generated.Path) {
 			return store.ErrTerminal
 		}
 		retrying = true
-		err := s.Store.FinishImageAttempt(ctx, id, index, attempt, "done", finishedAt, generated.Path, generated.URI, "", tailString(generated.RawOutput, 2000), "")
+		err := s.Store.FinishImageAttempt(ctx, id, index, attempt, "done", finishedAt, generated.Path, generated.URI, "", tailString(generated.RawOutput, 2000), "", usage)
 		if err == nil {
 			return nil
 		}
@@ -512,7 +519,8 @@ func (s *Service) saveGeneratedImage(ctx context.Context, id string, index, atte
 			if image.ImageIndex != index {
 				continue
 			}
-			if image.Status == "done" && image.Path == generated.Path && image.URI == generated.URI {
+			if image.Status == "done" && image.Path == generated.Path && image.URI == generated.URI &&
+				(usage == nil || image.UsageJSON == usage.Detail) {
 				return nil
 			}
 			if image.Status != "running" {
@@ -525,7 +533,7 @@ func (s *Service) saveGeneratedImage(ctx context.Context, id string, index, atte
 }
 
 func (s *Service) finishFailedImageAttempt(ctx context.Context, jobID string, index int, attempt int, finishedAt time.Time, lastError string) bool {
-	if err := s.Store.FinishImageAttempt(context.Background(), jobID, index, attempt, "failed", finishedAt, "", "", lastError, "", ""); err != nil {
+	if err := s.Store.FinishImageAttempt(context.Background(), jobID, index, attempt, "failed", finishedAt, "", "", lastError, "", "", nil); err != nil {
 		s.finishImageError(ctx, jobID, index)
 		return false
 	}
@@ -534,7 +542,7 @@ func (s *Service) finishFailedImageAttempt(ctx context.Context, jobID string, in
 }
 
 func (s *Service) finishCancelledImageAttempt(jobID string, index int, attempt int, finishedAt time.Time, lastError string) {
-	if err := s.Store.FinishImageAttempt(context.Background(), jobID, index, attempt, "cancelled", finishedAt, "", "", lastError, "", ""); err != nil {
+	if err := s.Store.FinishImageAttempt(context.Background(), jobID, index, attempt, "cancelled", finishedAt, "", "", lastError, "", "", nil); err != nil {
 		s.cancelImage(jobID, index)
 		return
 	}
