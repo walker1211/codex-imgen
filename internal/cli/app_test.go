@@ -430,3 +430,17 @@ func TestRejectBlankImageBeforeDispatch(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectInvalidConcurrencyBeforeDispatch(t *testing.T) {
+	for _, prefix := range [][]string{{"--backend", "relay"}, {"submit"}} {
+		for _, flags := range [][]string{
+			{"--concurrency", "-1"}, {"--concurrency=0"}, {"--concurrency=-2", "--concurrency=1"},
+		} {
+			assertRejectedBeforeDispatch(t, append(append(prefix, flags...), "draw"))
+		}
+		cmd, err := ParseCommand(append(prefix, "draw"))
+		if err != nil || (cmd.Name == "submit" && cmd.Concurrency != 0) || (cmd.Name == "run" && cmd.Concurrency != 2) {
+			t.Fatal("default concurrency changed")
+		}
+	}
+}

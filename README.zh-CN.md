@@ -294,6 +294,7 @@ email:
 - 用 `backend.type` 选择默认后端，用 `backend.openai` 或 `backend.relay` 设置 `model`、`quality`、`size`。运行时可用 `--image-model`、`--quality`、`--size` 覆盖。请按渠道选择支持的参数。原有 `backend.model`、推理强度和 Codex 提示词前缀只用于 Codex。
 - 中转基础地址可带或不带末尾的 `/v1`。需要 HTTPS，仅本机回环 IP 可用 HTTP。兼容服务须支持 Bearer 认证、JSON 文生图和 multipart 图生图，并在 `data[0].b64_json` 返回一张图片。请求格式为 PNG，收到 PNG、JPEG 或静态 WebP 时会完整解码校验，按实际格式保存原始字节（上限 32 MiB、2400 万像素）。本地参考图支持 PNG、JPEG、WebP，上传合计限制约 32 MiB。
 - 每张图发一个非流式请求。付费请求失败或超时不自动重发，重新提交前请先核对账单。同步 `--json` 及任务查询的 `images[].usage` 仅展示上游提供的 token 数。图片存入 `backend.delivery_dir`，未配置时存入数据目录的 `images/`。API 文件不会按 Codex 投递文件数自动清理。
+- HTTP 200 仍需核对响应和单张图片的状态及错误。明确失败时不交付、不重发。用量异常不影响有效图片交付。核心计数格式错误时省略 `usage`，缺失值保持未知，显式零值保留。用量不全时保留图片待对账，禁止为补齐用量重新生成。
 - 中转地址和令牌需一起设置在进程环境中，或一起写入同一份本机 `.env`。同步批量请求部分失败时退出码非零，已完成的文件路径和用量仍在 JSON 中，只需检查失败项。
 - API 后端的 `serve` 还需独立的 `IMGEN_SERVICE_TOKEN`（至少 24 个字符，建议使用随机生成的长令牌）。在本机服务和客户端设置相同值，勿复用任何上游 Key。CLI 自动传递，直接访问 HTTP 和 WebSocket 时使用 Bearer 认证。同步模式无需本地服务令牌。
 - 服务模式在启动时选定渠道，只监听回环 IP，不允许调用者传入地址或密钥。`submit` 沿用服务端设置，实时请求的参考图必须在配置的图片暂存目录内。请勿将本地服务转发到公网。
@@ -419,7 +420,7 @@ codex exec --json --image ./1.png -- '$imagegen 保留主体构图和姿态，�
 
 `POST /v1/jobs` 的 `count` 和 `generate.start` 的 `items[].count` 省略时默认生成 1 张。显式传值只接受正整数。传入 0、负数、`null` 等非法值时，HTTP 返回 400，WebSocket 在启动任何图片前拒绝整帧，返回 `session.failed` 和 `retryable: false`。Go 请求结构体的零值 `Count` 会在序列化时省略。旧客户端若显式发送 0，请改为省略字段或传 1。
 
-CLI 重复传入 `--count` 时，每个值都必须是正整数。文生图可以省略 `images` 或传空数组。数组为 `null`、路径为空白或 `null` 时，整次请求在启动前拒绝。
+CLI 显式传入的 `--count` 和 `--concurrency` 每次都必须是正整数。文生图可以省略 `images` 或传空数组。数组为 `null`、路径为空白或 `null` 时，整次请求在启动前拒绝。
 
 **升级服务前先停止旧进程**。旧版本不认识数据库锁。若启动提示有未结束的旧版任务，在确认旧进程已停止后，沿用原后端和配置执行一次 `./imgen serve --adopt-legacy-jobs`。该选项只接管旧任务的收尾，不重发生图请求。后续正常重启省略此选项。禁止新旧版本同时使用同一个数据库。
 

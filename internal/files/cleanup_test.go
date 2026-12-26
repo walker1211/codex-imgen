@@ -30,11 +30,22 @@ func cleanupFixture(t *testing.T) (*os.Root, *os.File, os.FileInfo, string) {
 	return dir, f, info, digest
 }
 
-func TestCleanupOnlyVerifiedFile(t *testing.T) {
-	dir, f, info, digest := cleanupFixture(t)
+// Windows can finalize the last write time when the writer closes.
+func closedCleanupFixture(t *testing.T) (*os.Root, os.FileInfo, string) {
+	t.Helper()
+	dir, f, initial, digest := cleanupFixture(t)
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
+	info, err := dir.Lstat(initial.Name())
+	if err != nil || !os.SameFile(initial, info) {
+		t.Fatal("fixture changed identity on close")
+	}
+	return dir, info, digest
+}
+
+func TestCleanupOnlyVerifiedFile(t *testing.T) {
+	dir, info, digest := closedCleanupFixture(t)
 	if err := RemoveVerified(dir, info, strings.Repeat("0", 64), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -88,5 +99,13 @@ func TestCleanupDirectoryIdentitySurvivesNameReuse(t *testing.T) {
 	RemoveEmptyDir(dir, info)
 	if now, err := dir.Lstat("session"); err != nil || !now.IsDir() {
 		t.Fatal("removed new empty directory")
+	}
+	current, err := DirectoryIdentity(filepath.Join(dir.Name(), "session"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RemoveEmptyDir(dir, current)
+	if _, err := dir.Lstat("session"); !os.IsNotExist(err) {
+		t.Fatal("verified empty directory was not removed")
 	}
 }

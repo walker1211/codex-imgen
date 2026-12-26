@@ -56,6 +56,17 @@ func inputFlags(fs *commandFlags, cmd *Command) {
 		cmd.Count = int(n)
 		return nil
 	})
+	fs.validate("concurrency", func(value string) error {
+		n, err := strconv.ParseInt(value, 0, strconv.IntSize)
+		if err != nil {
+			return errors.New("invalid command flags")
+		}
+		if n <= 0 {
+			return errors.New("--concurrency must be positive")
+		}
+		cmd.Concurrency = int(n)
+		return nil
+	})
 }
 
 var ErrHelp = flag.ErrHelp
@@ -120,7 +131,6 @@ func parseSubmit(args []string) (Command, error) {
 	fs := newCommandFlags("submit")
 	cmd := Command{Name: "submit"}
 	inputFlags(fs, &cmd)
-	fs.IntVar(&cmd.Concurrency, "concurrency", 0, "")
 	fs.BoolVar(&cmd.JSON, "json", false, "")
 	if err := fs.parsePrompt(args, &cmd); err != nil {
 		return Command{}, err
@@ -154,7 +164,6 @@ func parseRun(args []string) (Command, error) {
 		return nil
 	})
 	inputFlags(fs, &cmd)
-	fs.IntVar(&cmd.Concurrency, "concurrency", 2, "")
 	fs.BoolVar(&cmd.JSON, "json", false, "")
 	if err := fs.parsePrompt(args, &cmd); err != nil {
 		return Command{}, err
@@ -214,7 +223,7 @@ Backend flags (run and serve):
 Flags:
   --adopt-legacy-jobs  serve only, once after stopping an older unlocked service
   --count int          positive target image count (default 1)
-  --concurrency int    per-job max concurrency (submit defaults to server config)
+  --concurrency int    positive per-job limit (submit defaults to server config)
   --image path         local reference image path, repeatable
   --mask path          transparent PNG matching one PNG input (sync openai/relay, one output)
   --json               output JSON instead of plain text

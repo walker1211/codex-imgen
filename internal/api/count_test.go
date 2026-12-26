@@ -167,3 +167,31 @@ func TestRealtimeMissingPromptCannotReuseEarlierItem(t *testing.T) {
 		t.Fatal("missing prompt inherited an earlier value")
 	}
 }
+
+func TestConcurrencyRejectedBeforeDispatch(t *testing.T) {
+	for _, raw := range []string{"-1", "null", `-1,"concurrency":1`} {
+		gen := &countGenerator{}
+		svc := &countService{}
+		server := NewServerWithOptions(svc, ServerOptions{Realtime: RealtimeOptions{Enabled: true, Generator: gen}})
+		req := httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(`{"prompt":"test","concurrency":`+raw+`}`))
+		resp := httptest.NewRecorder()
+		server.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest || svc.calls != 0 {
+			t.Fatal("invalid job concurrency dispatched")
+		}
+		conn, events, closeConn := dialRealtimeWebSocketRaw(t, server)
+		frame := `{"type":"generate.start","items":[{"id":"one","prompt":"test"}],"max_concurrency":` + strings.ReplaceAll(raw, "concurrency", "max_concurrency") + `}`
+		if err := conn.WriteMessage(gws.OpcodeText, []byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+		first := readRawRealtimeEvent(t, events)
+		closeConn()
+		if string(first["type"]) != `"session.failed"` || string(first["retryable"]) != "false" || gen.calls.Load() != 0 {
+			t.Fatal("invalid session concurrency dispatched")
+		}
+	}
+	var job CreateJobRequest
+	if json.Unmarshal([]byte(`{"prompt":"test","concurrency":0}`), &job) != nil || job.Concurrency != 0 {
+		t.Fatal("legacy zero default unavailable")
+	}
+}

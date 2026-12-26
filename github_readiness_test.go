@@ -24,8 +24,21 @@ func TestGitHubCIWorkflowReadiness(t *testing.T) {
 		"gofmt -l",
 		"go vet ./...",
 		"go test ./...",
+		"runs-on: windows-latest",
+		"shell: pwsh",
+		"run: ./scripts/test-windows-filesystem.ps1",
 	} {
 		assertContains(t, content, want)
+	}
+	windows := readTextFile(t, "scripts/test-windows-filesystem.ps1")
+	for _, want := range []string{
+		"TestWindowsDatabaseLockAcrossProcesses",
+		"TestWindowsReferenceLocksAcrossDirectories",
+		"TestWindowsCleanupGuardsVerifiedHandle",
+		"TestOutputDirectoryReplacedBetweenDeliveries",
+		"TestSubmitRollbackSkipsReplacedDirectoryWithHardLink",
+	} {
+		assertContains(t, windows, want)
 	}
 }
 

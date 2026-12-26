@@ -21,6 +21,9 @@ type LocalEngine struct {
 }
 
 func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Result, error) {
+	if req.Concurrency < 0 {
+		return result.Result{}, errors.New("invalid concurrency")
+	}
 	ctx, finishBatch := backend.WithDeliveryBatch(ctx)
 	defer finishBatch()
 	inputs := req.Images

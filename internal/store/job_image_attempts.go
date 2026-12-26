@@ -22,7 +22,14 @@ func (s *Store) StartImageAttempt(ctx context.Context, jobID string, imageIndex 
 	return requireTransition(result, err)
 }
 
-func (s *Store) FinishImageAttempt(ctx context.Context, jobID string, imageIndex int, attempt int, status string, finishedAt time.Time, path string, uri string, lastError string, stdoutTail string, stderrTail string) error {
+// UsageReceipt contains only the validated, serialized image counters.
+// It is committed in the same transaction as the delivered output.
+type UsageReceipt struct {
+	Detail    string
+	ElapsedMS int64
+}
+
+func (s *Store) FinishImageAttempt(ctx context.Context, jobID string, imageIndex int, attempt int, status string, finishedAt time.Time, path string, uri string, lastError string, stdoutTail string, stderrTail string, usage *UsageReceipt) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -54,9 +61,20 @@ func (s *Store) FinishImageAttempt(ctx context.Context, jobID string, imageIndex
 	// Commit the successful attempt and its visible output together. A
 	// concurrent cancellation either preserves both or wins before either.
 	if status == "done" {
-		if _, err := tx.ExecContext(ctx, `UPDATE job_images SET status='done',path=?,uri=?
-            WHERE job_id=? AND image_index=? AND status='running'`, path, uri, jobID, imageIndex); err != nil {
+		image, err := tx.ExecContext(ctx, `UPDATE job_images SET status='done',path=?,uri=?
+            WHERE job_id=? AND image_index=? AND status='running'`, path, uri, jobID, imageIndex)
+		if err != nil {
 			return err
+		}
+		if usage != nil {
+			// Standalone legacy attempts have no image row. A receipt, however,
+			// must belong to the image committed by this transaction.
+			if err := requireTransition(image, nil); err != nil {
+				return err
+			}
+			if err := requireTransition(tx.ExecContext(ctx, upsertAttemptPhase, jobID, imageIndex, attempt, UsagePhase, finishedAt.UnixMilli(), usage.ElapsedMS, usage.Detail)); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()

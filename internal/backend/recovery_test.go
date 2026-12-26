@@ -112,7 +112,7 @@ func TestCodexRejectsPreexistingUnicodeThreadAlias(t *testing.T) {
 
 func testCodexCompletion(t *testing.T, runErr error) {
 	raw := samplePNG(t)
-	for _, kind := range []string{"valid", "coarse timestamp", "preexisting", "case alias", "empty", "truncated", "stale", "symlink", "other thread", "multiple", "extra file", "conflicting thread", "cancel", "command failure", "delivery failure"} {
+	for _, kind := range []string{"valid", "delivered", "coarse timestamp", "preexisting", "case alias", "empty", "truncated", "stale", "symlink", "other thread", "multiple", "extra file", "conflicting thread", "cancel", "command failure", "delivery failure"} {
 		t.Run(kind, func(t *testing.T) {
 			home := t.TempDir()
 			dir := filepath.Join(home, "generated_images", "current")
@@ -197,6 +197,15 @@ func testCodexCompletion(t *testing.T, runErr error) {
 				write(b.DeliveryDir, raw)
 			}
 			got, err := b.Generate(ctx, GenerateRequest{})
+			if kind == "delivered" {
+				if err != nil || !matchesFile(got.Path, raw) {
+					t.Fatal("verified delivery missing or changed")
+				}
+				if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+					t.Fatal("verified source directory not cleaned after delivery")
+				}
+				return
+			}
 			if kind == "valid" || kind == "coarse timestamp" {
 				if err != nil || got.Path != file {
 					t.Fatalf("did not recover valid file: %v", err)
@@ -213,6 +222,9 @@ func testCodexCompletion(t *testing.T, runErr error) {
 			}
 			if kind == "multiple" && !matchesFile(filepath.Join(dir, "next.png"), raw) {
 				t.Fatal("additional source removed")
+			}
+			if kind == "extra file" && !matchesFile(filepath.Join(dir, "notes.txt"), []byte("preserve")) {
+				t.Fatal("unrelated file removed or modified")
 			}
 			if kind == "cancel" && !errors.Is(err, context.Canceled) {
 				t.Fatal("ignored cancellation")
