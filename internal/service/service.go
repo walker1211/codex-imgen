@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -34,6 +35,7 @@ type JobStore interface {
 	UpdateJobStatus(context.Context, string, string) error
 	StartImageRun(context.Context, string, int, time.Time) error
 	UpdateImageStatus(context.Context, string, int, string) error
+	InvalidateDelivery(context.Context, string, int, string) error
 	StartImageAttempt(context.Context, string, int, int, time.Time) error
 	FinishImageAttempt(context.Context, string, int, int, string, time.Time, string, string, string, string, string, *store.UsageReceipt) error
 	RecordImageAttemptPhase(context.Context, string, int, int, string, time.Time, int64, string) error
@@ -63,6 +65,11 @@ type activeJob struct {
 	cancel      context.CancelFunc
 	launch      func(func() error) error
 	cancelEvent sync.Once
+	confirmed   []atomic.Bool
+}
+
+func (j *activeJob) imageConfirmed(index int) bool {
+	return index > 0 && index <= len(j.confirmed) && j.confirmed[index-1].Load()
 }
 
 func (j *activeJob) checkStart(ctx context.Context) error {
@@ -273,7 +280,7 @@ func (s *Service) CreateJob(req api.CreateJobRequest) (api.CreateJobResult, erro
 	}
 	var active *activeJob
 	if s.Generator != nil {
-		active = &activeJob{launch: s.Store.LaunchProcess}
+		active = &activeJob{launch: s.Store.LaunchProcess, confirmed: make([]atomic.Bool, count)}
 		ctx, active.cancel = context.WithCancel(ctx)
 		if s.active == nil {
 			s.active = make(map[string]*activeJob)
@@ -298,9 +305,13 @@ func (s *Service) CreateJob(req api.CreateJobRequest) (api.CreateJobResult, erro
 }
 
 func (s *Service) Active(jobID string) bool {
+	return s.activeJob(jobID) != nil
+}
+
+func (s *Service) activeJob(jobID string) *activeJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.active[jobID] != nil
+	return s.active[jobID]
 }
 
 func (s *Service) finishImageError(ctx context.Context, jobID string, index int) {
@@ -311,6 +322,10 @@ func (s *Service) finishImageError(ctx context.Context, jobID string, index int)
 	if err := s.Store.UpdateImageStatus(context.Background(), jobID, index, "failed"); err != nil {
 		return
 	}
+	s.publishImageFailure(jobID, index)
+}
+
+func (s *Service) publishImageFailure(jobID string, index int) {
 	logutil.Warnf("image failed job_id=%s image_index=%d", jobID, index)
 	s.publish(notify.Event{Type: "image.failed", JobID: jobID, Index: index, Status: "failed"})
 }
@@ -450,6 +465,19 @@ func (s *Service) runJobImage(ctx context.Context, job store.Job, active *active
 				s.finishImageError(ctx, job.JobID, index)
 				return
 			}
+			// A slow commit or a lost acknowledgement can outlive the file.
+			// Correct the committed row before publishing or counting it.
+			if files.DeliveryChanged(generated.Path) {
+				backend.PreserveDeliveries(ctx)
+				lifetime := s.Store.Lifetime()
+				if err := s.retryStorage(lifetime, func() error {
+					return s.Store.InvalidateDelivery(lifetime, job.JobID, index, generated.Path)
+				}); err == nil {
+					s.publishImageFailure(job.JobID, index)
+				}
+				return
+			}
+			active.confirmed[index-1].Store(true)
 			logutil.Printf("image attempt succeeded job_id=%s image_index=%d attempt=%d path=%s", job.JobID, index, attempt, generated.Path)
 			logutil.Printf("image completed job_id=%s image_index=%d path=%s", job.JobID, index, generated.Path)
 			event := map[string]any{"status": "done", "path": generated.Path, "uri": generated.URI}
@@ -615,6 +643,9 @@ func (s *Service) finishJob(job store.Job, active *activeJob, stopped bool) erro
 }
 
 func (s *Service) GetJob(jobID string) (api.JobStatus, error) {
+	// Capture the owner before reading SQLite. A worker may finish a
+	// correction and leave the active map while we read an older snapshot.
+	active := s.activeJob(jobID)
 	job, images, err := s.Store.GetJob(context.Background(), jobID)
 	if errors.Is(err, store.ErrNotFound) {
 		return api.JobStatus{}, api.ErrNotFound
@@ -624,6 +655,16 @@ func (s *Service) GetJob(jobID string) (api.JobStatus, error) {
 	}
 	status := api.JobStatus{JobID: job.JobID, Status: job.Status, Count: job.EffectiveCount}
 	for _, image := range images {
+		// A receipt may be visible before the worker verifies the file.
+		// Cancellation is terminal, so a client may never poll again. Check
+		// any such result now instead of hiding a committed delivery.
+		if active != nil && image.Status == "done" && !active.imageConfirmed(image.ImageIndex) {
+			if job.Status != "cancelled" {
+				image.Status = "running"
+			} else if files.DeliveryChanged(image.Path) {
+				image.Status = "failed"
+			}
+		}
 		item := api.JobImage{Index: image.ImageIndex, Status: image.Status}
 		if image.Status == "done" {
 			item.Path, item.URI = image.Path, image.URI
@@ -655,9 +696,7 @@ func (s *Service) ListJobs(limit int) ([]api.JobSummary, error) {
 }
 
 func (s *Service) CancelJob(jobID string) error {
-	s.mu.Lock()
-	active := s.active[jobID]
-	s.mu.Unlock()
+	active := s.activeJob(jobID)
 	var err error
 	if active == nil {
 		err = s.Store.CancelInterruptedJob(context.Background(), jobID)

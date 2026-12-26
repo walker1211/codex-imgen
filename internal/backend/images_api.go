@@ -208,7 +208,7 @@ func (g *ImagesAPI) Generate(ctx context.Context, req GenerateRequest) (Generate
 	if ctx.Err() != nil {
 		return GenerateResult{}, fmt.Errorf("%w: %w", ErrImagesAPI, ctx.Err())
 	}
-	path, err := output.publish("imgen-"+rand.Text()+ext, raw)
+	path, err := output.publish("imgen-"+rand.Text()+"-"+imageDigest(raw)+ext, raw)
 	if err != nil {
 		return GenerateResult{}, fmt.Errorf("%w: cannot save image", ErrImagesAPI)
 	}

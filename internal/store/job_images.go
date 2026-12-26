@@ -34,19 +34,24 @@ const unfinishedCancellation = `(` + pendingWork + `
 // An old running/queued row may represent an already billed request. Do not
 // assume a queued row is safe to replay, even if it has no attempt record.
 func (s *Store) ReconcileInterruptedJobs(ctx context.Context, now time.Time, lease time.Duration, active func(string) bool) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT job_id, status FROM jobs
-        WHERE (status IN ('queued','running') AND (service_owned=1 OR ?) AND (? OR NOT EXISTS (
+	rows, err := s.db.QueryContext(ctx, `SELECT job_id, status,
+        status IN ('queued','running') AND ? AND EXISTS (
           SELECT 1 FROM job_images WHERE job_id=jobs.job_id AND status='running' AND started_at>?
-        ))) OR (status='cancelled' AND `+unfinishedCancellation+`)
-        OR (status IN ('completed','partial_success','failed') AND `+pendingWork+`)`, s.owner == nil, lease <= 0, now.Add(-lease).Unix())
+        ) FROM jobs WHERE (status IN ('queued','running') AND (service_owned=1 OR ?))
+        OR (status='cancelled' AND `+unfinishedCancellation+`)
+        OR (status IN ('completed','partial_success','failed') AND `+pendingWork+`)`, lease > 0, now.Add(-lease).Unix(), s.owner == nil)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var jobs []Job
+	type interruptedJob struct {
+		Job
+		leased bool
+	}
+	var jobs []interruptedJob
 	for rows.Next() {
-		var job Job
-		if err := rows.Scan(&job.JobID, &job.Status); err != nil {
+		var job interruptedJob
+		if err := rows.Scan(&job.JobID, &job.Status, &job.leased); err != nil {
 			return err
 		}
 		jobs = append(jobs, job)
@@ -62,11 +67,37 @@ func (s *Store) ReconcileInterruptedJobs(ctx context.Context, now time.Time, lea
 		if active != nil && active(job.JobID) {
 			continue
 		}
-		if err := s.closeInterrupted(ctx, job, now); err != nil {
+		if job.leased {
+			// A fresh running sibling delays finalization, but completed
+			// images are visible to clients as soon as the service starts.
+			_, images, err := s.GetJob(ctx, job.JobID)
+			if err != nil {
+				return err
+			}
+			for _, img := range images {
+				if img.Status == "done" && files.DeliveryChanged(img.Path) {
+					if err := s.InvalidateDelivery(ctx, job.JobID, img.ImageIndex, img.Path); err != nil && err != ErrTerminal {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		if err := s.closeInterrupted(ctx, job.Job, now); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// InvalidateDelivery withdraws only the matching visible result. Leave the
+// original attempt and usage intact for reconciliation, never replay it.
+func (s *Store) InvalidateDelivery(ctx context.Context, id string, index int, path string) error {
+	return requireTransition(s.db.ExecContext(ctx, `UPDATE job_images
+        SET status='failed',path='',uri='',last_error='invalid output'
+        WHERE job_id=? AND image_index=? AND status='done' AND path=?
+        AND EXISTS (SELECT 1 FROM jobs WHERE job_id=job_images.job_id AND status IN ('running','queued','cancelled'))`,
+		id, index, path))
 }
 
 func (s *Store) closeInterrupted(ctx context.Context, job Job, now time.Time) error {
