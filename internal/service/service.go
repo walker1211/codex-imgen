@@ -189,6 +189,9 @@ func tailString(value string, limit int) string {
 }
 
 func (s *Service) CreateJob(req api.CreateJobRequest) (api.CreateJobResult, error) {
+	if req.Concurrency < 0 {
+		return api.CreateJobResult{}, errors.New("invalid concurrency")
+	}
 	if strings.TrimSpace(req.Prompt) == "" {
 		return api.CreateJobResult{}, errors.New("prompt is required")
 	}

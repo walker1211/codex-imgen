@@ -420,7 +420,7 @@ Submit and query from another terminal:
 
 For `POST /v1/jobs` and each `generate.start` item, omit `count` to request one image. Explicit values must be positive JSON integers. Zero, negative values and `null` return HTTP 400 or reject the entire WebSocket frame with `session.failed` and `retryable: false` before any item starts. Go request structs omit a zero-valued `Count` when marshaling. Clients that previously sent zero explicitly must omit the field or send 1.
 
-Each CLI `--count` must be positive, even when repeated. Omit `images` or pass an empty array for text-to-image. A null array or a blank or null image path rejects the entire request before dispatch.
+Each CLI `--count` and `--concurrency` must be positive, even when repeated. Omit `images` or pass an empty array for text-to-image. A null array or a blank or null image path rejects the entire request before dispatch.
 
 **Upgrading a service**. Stop the old process first. Older binaries ignore the database lock. If startup reports unfinished jobs from an unlocked version, verify that the previous service has stopped, then run `./imgen serve --adopt-legacy-jobs` once with the same backend and configuration. This allows recovery without resubmission. Omit the flag on subsequent restarts. Never run both versions against the same database.
 

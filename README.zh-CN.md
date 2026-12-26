@@ -420,7 +420,7 @@ codex exec --json --image ./1.png -- '$imagegen 保留主体构图和姿态，�
 
 `POST /v1/jobs` 的 `count` 和 `generate.start` 的 `items[].count` 省略时默认生成 1 张。显式传值只接受正整数。传入 0、负数、`null` 等非法值时，HTTP 返回 400，WebSocket 在启动任何图片前拒绝整帧，返回 `session.failed` 和 `retryable: false`。Go 请求结构体的零值 `Count` 会在序列化时省略。旧客户端若显式发送 0，请改为省略字段或传 1。
 
-CLI 重复传入 `--count` 时，每个值都必须是正整数。文生图可以省略 `images` 或传空数组。数组为 `null`、路径为空白或 `null` 时，整次请求在启动前拒绝。
+CLI 显式传入的 `--count` 和 `--concurrency` 每次都必须是正整数。文生图可以省略 `images` 或传空数组。数组为 `null`、路径为空白或 `null` 时，整次请求在启动前拒绝。
 
 **升级服务前先停止旧进程**。旧版本不认识数据库锁。若启动提示有未结束的旧版任务，在确认旧进程已停止后，沿用原后端和配置执行一次 `./imgen serve --adopt-legacy-jobs`。该选项只接管旧任务的收尾，不重发生图请求。后续正常重启省略此选项。禁止新旧版本同时使用同一个数据库。
 

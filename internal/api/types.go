@@ -34,6 +34,18 @@ type RealtimeItem struct {
 // defaults to one. Validate each occurrence, including explicit null.
 type requestCount int
 
+// Existing Go clients send zero to select the configured default.
+type requestConcurrency int
+
+func (c *requestConcurrency) UnmarshalJSON(data []byte) error {
+	var n int
+	if string(data) == "null" || json.Unmarshal(data, &n) != nil || n < 0 {
+		return errors.New("invalid concurrency")
+	}
+	*c = requestConcurrency(n)
+	return nil
+}
+
 var errInvalidCount = errors.New("count must be a positive integer")
 var errInvalidImages = errors.New("images must be an array of non-empty paths")
 var errInvalidPrompt = errors.New("prompt is required")
@@ -93,9 +105,10 @@ func (req *CreateJobRequest) UnmarshalJSON(data []byte) error {
 	type job CreateJobRequest
 	wire := struct {
 		*job
-		Prompt requestPrompt `json:"prompt"`
-		Count  requestCount  `json:"count"`
-		Images requestImages `json:"images"`
+		Prompt      requestPrompt      `json:"prompt"`
+		Count       requestCount       `json:"count"`
+		Concurrency requestConcurrency `json:"concurrency"`
+		Images      requestImages      `json:"images"`
 	}{job: (*job)(req), Count: 1}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -105,7 +118,21 @@ func (req *CreateJobRequest) UnmarshalJSON(data []byte) error {
 	}
 	req.Prompt = string(wire.Prompt)
 	req.Count = int(wire.Count)
+	req.Concurrency = int(wire.Concurrency)
 	req.Images = wire.Images
+	return nil
+}
+
+func (req *RealtimeStartRequest) UnmarshalJSON(data []byte) error {
+	type start RealtimeStartRequest
+	wire := struct {
+		*start
+		MaxConcurrency requestConcurrency `json:"max_concurrency"`
+	}{start: (*start)(req)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	req.MaxConcurrency = int(wire.MaxConcurrency)
 	return nil
 }
 
