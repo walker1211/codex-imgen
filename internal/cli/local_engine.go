@@ -21,8 +21,8 @@ type LocalEngine struct {
 }
 
 func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Result, error) {
-	if req.Concurrency < 0 {
-		return result.Result{}, errors.New("invalid concurrency")
+	if err := validateSyncLimits(req.Count, req.Concurrency); err != nil {
+		return result.Result{}, err
 	}
 	ctx, finishBatch := backend.WithDeliveryBatch(ctx)
 	defer finishBatch()
@@ -36,10 +36,10 @@ func (e LocalEngine) RunSync(ctx context.Context, req SyncRequest) (result.Resul
 		}
 		return result.Result{}, errors.New("reference protection failed")
 	}
-	if req.Count <= 0 {
+	if req.Count == 0 {
 		req.Count = 1
 	}
-	if req.Concurrency <= 0 {
+	if req.Concurrency == 0 {
 		req.Concurrency = 1
 	}
 	if req.Concurrency > req.Count {

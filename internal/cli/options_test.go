@@ -3,8 +3,34 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"math"
+	"strconv"
+	"strings"
 	"testing"
 )
+
+func TestSyncLimitsBeforeDispatch(t *testing.T) {
+	maxInt := strconv.Itoa(math.MaxInt)
+	for _, args := range [][]string{
+		{"--count", maxInt, "draw"},
+		{"--count=1001", "--count=1", "draw"},
+		{"--concurrency", maxInt, "draw"},
+		{"--concurrency=33", "--concurrency=1", "draw"},
+	} {
+		assertRejectedBeforeDispatch(t, args)
+	}
+	cmd, err := ParseCommand([]string{"--count=1000", "--concurrency=32", "draw"})
+	if err != nil || cmd.Count != 1000 || cmd.Concurrency != 32 {
+		t.Fatalf("sync boundary rejected: %v", err)
+	}
+	cmd, err = ParseCommand([]string{"submit", "--count=1001", "--concurrency=33", "draw"})
+	if err != nil || cmd.Count != 1001 || cmd.Concurrency != 33 {
+		t.Fatalf("submit limits must remain server-controlled: %v", err)
+	}
+	if help := UsageText(); !strings.Contains(help, "sync max 1000") || !strings.Contains(help, "sync max 32") {
+		t.Error("missing sync limits in help")
+	}
+}
 
 func TestParseOptionsSubmitCommand(t *testing.T) {
 	cmd, err := ParseCommand([]string{"submit", "--count", "4", "--concurrency", "2", "draw a dragon"})

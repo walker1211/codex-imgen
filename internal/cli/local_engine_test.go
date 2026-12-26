@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -54,6 +55,38 @@ func (g *flakyGenerator) Generate(ctx context.Context, req backend.GenerateReque
 		return backend.GenerateResult{}, errors.New("TooManyRequests")
 	}
 	return backend.GenerateResult{Path: "/tmp/retry-success.png"}, nil
+}
+
+func TestLocalEngineRejectsInvalidBatchBeforeAllocation(t *testing.T) {
+	for _, req := range []SyncRequest{
+		{Count: math.MaxInt},
+		{Count: 1001},
+		{Count: -1},
+		{Count: 1, Concurrency: math.MaxInt},
+		{Count: 1, Concurrency: 33},
+		{Count: 1, Concurrency: -1},
+	} {
+		gen := &recordingGenerator{}
+		engine := LocalEngine{Generator: gen}
+		req.Prompt = "draw"
+		res, err := engine.RunSync(t.Context(), req)
+		if err == nil || len(res.Images) != 0 || len(gen.prompts) != 0 {
+			t.Errorf("invalid batch accepted: count=%d concurrency=%d", req.Count, req.Concurrency)
+		}
+	}
+}
+
+func TestLocalEngineAcceptsDefaultAndBoundedBatches(t *testing.T) {
+	for _, req := range []SyncRequest{{}, {Count: 2, Concurrency: 32}, {Count: 1000, Concurrency: 32}} {
+		gen := &recordingGenerator{}
+		engine := LocalEngine{Generator: gen}
+		req.Prompt = "draw"
+		res, err := engine.RunSync(t.Context(), req)
+		want := max(1, req.Count)
+		if err != nil || !res.OK || res.Completed != want || len(gen.prompts) != want {
+			t.Errorf("count=%d concurrency=%d completed=%d err=%v", req.Count, req.Concurrency, res.Completed, err)
+		}
+	}
 }
 
 func TestLocalEngineBuildsPromptForEachImage(t *testing.T) {

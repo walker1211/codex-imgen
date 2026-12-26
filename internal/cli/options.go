@@ -3,10 +3,27 @@ package cli
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
 )
+
+const (
+	maxSyncCount       = 1000
+	maxSyncConcurrency = 32
+)
+
+// Zero means omitted for direct engine callers. Explicit CLI values must be positive.
+func validateSyncLimits(count, concurrency int) error {
+	if count < 0 || count > maxSyncCount {
+		return fmt.Errorf("--count must be between 1 and %d for sync generation", maxSyncCount)
+	}
+	if concurrency < 0 || concurrency > maxSyncConcurrency {
+		return fmt.Errorf("--concurrency must be between 1 and %d for sync generation", maxSyncConcurrency)
+	}
+	return nil
+}
 
 // flag includes the rejected argument in parse errors. Keep our own
 // validation diagnostics separately so only fixed messages reach the CLI.
@@ -40,6 +57,13 @@ func (fs *commandFlags) Parse(args []string) error {
 }
 
 func inputFlags(fs *commandFlags, cmd *Command) {
+	// Check every occurrence so a later override cannot hide an invalid batch.
+	checkLimits := func() error {
+		if cmd.Name == "run" {
+			return validateSyncLimits(cmd.Count, cmd.Concurrency)
+		}
+		return nil
+	}
 	fs.validate("image", func(value string) error {
 		if strings.TrimSpace(value) == "" {
 			return errors.New("expected a non-empty image path")
@@ -54,7 +78,7 @@ func inputFlags(fs *commandFlags, cmd *Command) {
 			return errors.New("--count must be positive")
 		}
 		cmd.Count = int(n)
-		return nil
+		return checkLimits()
 	})
 	fs.validate("concurrency", func(value string) error {
 		n, err := strconv.ParseInt(value, 0, strconv.IntSize)
@@ -65,7 +89,7 @@ func inputFlags(fs *commandFlags, cmd *Command) {
 			return errors.New("--concurrency must be positive")
 		}
 		cmd.Concurrency = int(n)
-		return nil
+		return checkLimits()
 	})
 }
 
@@ -205,7 +229,7 @@ func parseDoctor(args []string) (Command, error) {
 }
 
 func UsageText() string {
-	return strings.TrimSpace(`Usage: imgen [flags] "prompt"
+	return fmt.Sprintf(`Usage: imgen [flags] "prompt"
        imgen submit [flags] "prompt"
        imgen serve [backend flags] [--adopt-legacy-jobs]
        imgen status <job-id>
@@ -222,11 +246,12 @@ Backend flags (run and serve):
 
 Flags:
   --adopt-legacy-jobs  serve only, once after stopping an older unlocked service
-  --count int          positive target image count (default 1)
-  --concurrency int    positive per-job limit (submit defaults to server config)
+  --count int          positive image count (default 1, sync max %d)
+  --concurrency int    positive per-job limit (sync default 2, sync max %d)
+                       submit uses server limits and defaults to server concurrency
   --image path         local reference image path, repeatable
   --mask path          transparent PNG matching one PNG input (sync openai/relay, one output)
   --json               output JSON instead of plain text
   -h, --help, help     show this help text (use -- help for a literal prompt)
-`) + "\n"
+`, maxSyncCount, maxSyncConcurrency)
 }
