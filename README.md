@@ -80,9 +80,6 @@ Download the archive for your OS/arch from [GitHub Releases](https://github.com/
 ```bash
 tar -xzf codex-imgen-darwin-arm64.tar.gz
 cd codex-imgen-darwin-arm64
-[ -e configs/config.yaml ] || cp configs/config.example.yaml configs/config.yaml
-# Optional for API credentials or email settings, skip if .env already exists
-[ -e .env ] || cp .example.env .env
 ./imgen --help
 ```
 
@@ -97,18 +94,15 @@ Requires Go. The default backend also needs a signed-in Codex CLI.
 ```bash
 git clone https://github.com/walker1211/codex-imgen.git
 cd codex-imgen
-cp configs/config.example.yaml configs/config.yaml
-# Optional for API credentials or email settings, skip if .env already exists
-cp .example.env .env
 bash ./build.sh
 ./imgen --help
 ```
 
 The source-build commands above assume a Unix-like shell. On Windows, built binaries are named `imgen.exe` and `skill-sync.exe`.
 
-Fill in `configs/config.yaml` before using service mode, custom backend settings, or email notifications. Put SMTP auth secrets in `.env` only.
+Run `imgen` from a trusted working directory, even when the binary is on `PATH`. The CLI looks for two optional files there, `configs/config.yaml` and `.env`. With no YAML file, it uses built-in defaults, applicable environment settings and command-line flags. If the YAML file is unreadable or invalid, fix it before continuing.
 
-Note: the binary reads `configs/config.yaml` from the current working directory. Adding the binary to `PATH` does not remove that requirement.
+The CLI reads `.env` even when YAML is absent. Existing process variables take precedence. See [Configuration](#configuration) to customize service, backend or email settings.
 
 Running `./imgen` without arguments or with `help`, `-h` or `--help` prints help without loading configuration or invoking a backend. Use `./imgen -- help` only when you intend to generate from the literal prompt `help`. A prompt must contain non-whitespace text. A missing, null or blank prompt rejects the entire realtime frame before generation.
 
@@ -164,14 +158,14 @@ Rules:
 - Keep structured configuration in YAML.
 - `EMAIL_SMTP_AUTH_CODE` is the SMTP auth code used for email delivery.
 
-Initialization:
+Copy only the templates you need. These commands preserve existing files.
 
 ```bash
-cp configs/config.example.yaml configs/config.yaml
-cp .example.env .env
+[ -e configs/config.yaml ] || [ -L configs/config.yaml ] || cp configs/config.example.yaml configs/config.yaml
+[ -e .env ] || [ -L .env ] || cp .example.env .env
 ```
 
-Then edit `configs/config.yaml` as needed:
+The following example shows how to customize `configs/config.yaml`.
 
 ```yaml
 server:
@@ -368,7 +362,7 @@ This project only generates images and returns local file paths. Telegram, OpenC
 
 Integrations should follow this minimal contract:
 
-1. Resolve the config working directory before calling the CLI: prefer `IMGEN_REPO_ROOT`; otherwise walk upward from the current directory until finding `configs/config.yaml` plus `./imgen`, `build.sh`, or `go.mod`; then try explicit user-provided install paths. Do not scan the whole filesystem.
+1. Follow the [working directory discovery rules](.agents/skills/imgen/references/imgen-usage.md#finding-repo-root-or-config-cwd). If the caller specifies `IMGEN_REPO_ROOT`, verify it and stop if it is invalid. Otherwise, search upward from the trusted working directory, then check user-provided installation paths. For a source checkout without YAML, verify both the codex-imgen module in `go.mod` and the `cmd/imgen` directory. Do not scan the whole filesystem.
 2. Run `./imgen --json ...` from that directory, or use `./imgen get --json <job-id>` in service mode.
 3. For OpenClaw/TG, use `IMGEN_DELIVERY_DIR` or `backend.delivery_dir` to copy images into an OpenClaw-sendable workspace/media directory, and use `delivery_max_files` to manage old deliveries. Enable `cleanup_source_thread_dir` only to remove verified single sources after copying.
 4. Synchronous success requires `ok: true` and non-empty `images[].path` values for the expected images; service jobs expose final files through `images[].path` after completion.
