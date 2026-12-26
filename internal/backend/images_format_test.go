@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/walker1211/codex-imgen/internal/config"
+	"github.com/walker1211/codex-imgen/internal/files"
 )
 
 func TestImagesAPIRequestedFormatDiffers(t *testing.T) {
@@ -72,18 +73,21 @@ func TestImagesAPIRequestedFormatDiffers(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := g.Generate(t.Context(), GenerateRequest{Prompt: "test"})
-			files, listErr := os.ReadDir(dir)
+			entries, listErr := os.ReadDir(dir)
 			if calls.Load() != 1 || listErr != nil {
 				t.Fatal("unexpected request count or unreadable directory")
 			}
 			if tc.ext == "" {
-				if !errors.Is(err, ErrImagesAPI) || Retryable(err) || len(files) != 0 {
+				if !errors.Is(err, ErrImagesAPI) || Retryable(err) || len(entries) != 0 {
 					t.Fatal("invalid image was accepted, retried or left on disk")
 				}
 				return
 			}
-			if err != nil || filepath.Ext(got.Path) != tc.ext || !strings.HasSuffix(got.URI, tc.ext) || len(files) != 1 || got.Usage == nil || got.Usage.TotalTokens != 7 {
+			if err != nil || filepath.Ext(got.Path) != tc.ext || !strings.HasSuffix(got.URI, tc.ext) || len(entries) != 1 || got.Usage == nil || got.Usage.TotalTokens != 7 {
 				t.Fatal("incorrect output format or usage")
+			}
+			if _, _, managed := files.ParseCodexDelivery(filepath.Base(got.Path)); managed || !files.ValidImageFile(got.Path) || !strings.HasSuffix(got.Path, "-"+imageDigest(tc.data)+tc.ext) {
+				t.Fatal("expected a verified API delivery outside Codex retention")
 			}
 			if data, err := os.ReadFile(got.Path); err != nil || !bytes.Equal(data, tc.data) {
 				t.Fatal("original bytes lost")

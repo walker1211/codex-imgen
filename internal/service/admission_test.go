@@ -164,8 +164,9 @@ func testPausedAdmission(t *testing.T, mode string) {
 
 type interruptedWrite struct {
 	*store.Store
-	mode             string
-	starts, finishes int
+	mode                string
+	starts, finishes    int
+	afterCommit, resume chan struct{}
 }
 
 func (s *interruptedWrite) UpdateJobStatus(ctx context.Context, id, status string) error {
@@ -186,13 +187,31 @@ func (s *interruptedWrite) FinishImageAttempt(ctx context.Context, id string, in
 	if s.mode == "save" && s.finishes <= 4 {
 		return errors.New("transient save")
 	}
-	if s.mode == "replaced" && s.finishes == 1 {
-		var other bytes.Buffer
-		if err := png.Encode(&other, image.NewGray(image.Rect(0, 0, 3, 1))); err != nil {
-			return err
+	if s.finishes == 1 && (s.mode == "replaced" || s.afterCommit != nil) {
+		if s.afterCommit != nil {
+			if err := s.Store.FinishImageAttempt(ctx, id, index, attempt, status, when, path, uri, reason, stdout, stderr, usage); err != nil {
+				return err
+			}
 		}
-		if err := os.WriteFile(path, other.Bytes(), 0600); err != nil {
-			return err
+		if s.mode != "cancel-intact" {
+			var other bytes.Buffer
+			if err := png.Encode(&other, image.NewGray(image.Rect(0, 0, 3, 1))); err != nil {
+				return err
+			}
+			if err := os.WriteFile(path, other.Bytes(), 0600); err != nil {
+				return err
+			}
+		}
+		if s.afterCommit != nil {
+			close(s.afterCommit)
+			select {
+			case <-s.resume:
+			case <-s.Store.Lifetime().Done():
+				return context.Canceled
+			}
+			if s.mode != "ack-replaced" {
+				return nil
+			}
 		}
 		return errors.New("transient save with replacement")
 	}

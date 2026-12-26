@@ -235,3 +235,44 @@ func TestReconcilePendingImagesUnderTerminalParent(t *testing.T) {
 		})
 	}
 }
+
+func TestLeasedDeliveryValidationSkipsActiveJobsAndHistory(t *testing.T) {
+	db := openAttemptTestStore(t)
+	ctx := t.Context()
+	now := time.Now()
+	missing := filepath.Join(t.TempDir(), fmt.Sprintf("imgen-%s-%x.png", rand.Text(), sha256.Sum256(nil)))
+	for _, id := range []string{"active", "offline", "completed"} {
+		job := Job{JobID: id, Status: "running", EffectiveCount: 2}
+		rows := []JobImage{{JobID: id, ImageIndex: 1, Status: "done", Path: missing}}
+		if id == "completed" {
+			job.Status, job.EffectiveCount = "completed", 1
+		} else {
+			rows = append(rows, JobImage{JobID: id, ImageIndex: 2, Status: "running", StartedAt: now})
+		}
+		if err := db.CreateJob(ctx, job, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.InvalidateDelivery(ctx, "completed", 1, missing); err != ErrTerminal {
+		t.Fatal("rewrote completed history")
+	}
+	if err := db.InvalidateDelivery(ctx, "active", 1, missing+".other"); err != ErrTerminal {
+		t.Fatal("stale validation changed another publication")
+	}
+	if err := db.ReconcileInterruptedJobs(ctx, now, time.Minute, func(id string) bool { return id == "active" }); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"active", "offline", "completed"} {
+		job, images, err := db.GetJob(ctx, id)
+		if err != nil || len(images) == 0 {
+			t.Fatal("missing job")
+		}
+		if id == "offline" {
+			if job.Status != "running" || images[0].Status != "failed" || images[0].Path != "" || images[1].Status != "running" {
+				t.Fatal("invalid leased result retained or running sibling changed")
+			}
+		} else if images[0].Status != "done" || images[0].Path != missing {
+			t.Fatal("live delivery or completed history changed")
+		}
+	}
+}

@@ -44,7 +44,7 @@ func VerifiedImageFile(path string) os.FileInfo {
 	if err != nil || int64(len(data)) != info.Size() {
 		return nil
 	}
-	if _, digest, ok := ParseCodexDelivery(filepath.Base(path)); ok {
+	if digest := deliveryDigest(filepath.Base(path)); digest != "" {
 		sum := sha256.Sum256(data)
 		if hex.EncodeToString(sum[:]) != digest {
 			return nil
