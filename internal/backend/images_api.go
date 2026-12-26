@@ -382,16 +382,8 @@ func (g *ImagesAPI) readImage(ctx context.Context, path string, limit int) ([]by
 	if err != nil || int64(len(data)) != ref.info.Size() {
 		return nil, invalid
 	}
-	if !ref.unchanged() {
+	if !ref.unchanged() || imageDigest(data) != ref.digest {
 		return nil, invalid
 	}
-	// Size and timestamps alone cannot detect same-length in-place edits.
-	digest := imageDigest(data)
-	ref.mu.Lock()
-	defer ref.mu.Unlock()
-	if ref.digest != "" && digest != ref.digest {
-		return nil, invalid
-	}
-	ref.digest = digest
 	return data, nil
 }
