@@ -80,9 +80,6 @@ Codex CLI 本身已经有图像生成能力。`codex-imgen` 关注的是它外�
 ```bash
 tar -xzf codex-imgen-darwin-arm64.tar.gz
 cd codex-imgen-darwin-arm64
-[ -e configs/config.yaml ] || cp configs/config.example.yaml configs/config.yaml
-# 可选，用于 API 凭据或邮件配置，已有 .env 请跳过
-[ -e .env ] || cp .example.env .env
 ./imgen --help
 ```
 
@@ -97,18 +94,15 @@ Release 归档包含 `imgen`、`skill-sync` 二进制、`.agents/skills/imgen`�
 ```bash
 git clone https://github.com/walker1211/codex-imgen.git
 cd codex-imgen
-cp configs/config.example.yaml configs/config.yaml
-# 可选，用于 API 凭据或邮件配置，已有 .env 请跳过
-cp .example.env .env
 bash ./build.sh
 ./imgen --help
 ```
 
 上面的源码构建命令默认使用类 Unix shell；Windows 下构建出的二进制名为 `imgen.exe` 和 `skill-sync.exe`。
 
-在使用服务模式、自定义 backend 或邮件通知前，请先填写 `configs/config.yaml`。SMTP 授权码等敏感信息只放 `.env`。
+即使已将二进制加入 `PATH`，也要在可信的工作目录中运行 `imgen`。程序从该目录查找两个可选文件 `configs/config.yaml` 和 `.env`。没有 YAML 文件时，程序使用内置默认值，并应用相应的环境变量和命令行参数。已有的 YAML 文件无法读取或格式有误时，请先修复。
 
-说明：程序默认从当前工作目录读取 `configs/config.yaml`。即使把二进制加入 `PATH`，也仍然需要在包含 `configs/config.yaml` 的工作目录中运行。
+没有 YAML 文件时，程序仍会读取 `.env`，进程中已有的环境变量优先。需要自定义服务、后端或邮件设置时，请参阅[配置](#配置)。
 
 运行 `./imgen` 不带参数，或使用 `help`、`-h`、`--help`，只会显示帮助，不加载配置，也不调用后端。确实要用单词 `help` 作为提示词生成图片时，使用 `./imgen -- help`。提示词须包含非空白文字。实时请求中任一条目的提示词缺失、为 `null` 或仅含空白时，服务会在生成前拒绝整帧。
 
@@ -164,14 +158,14 @@ go run ./cmd/skill-sync --apply
 - YAML 只放结构化配置。
 - `EMAIL_SMTP_AUTH_CODE` 是邮件 SMTP 授权码，供邮件发送使用。
 
-初始化方式：
+按需复制模板。以下命令会保留已有文件。
 
 ```bash
-cp configs/config.example.yaml configs/config.yaml
-cp .example.env .env
+[ -e configs/config.yaml ] || [ -L configs/config.yaml ] || cp configs/config.example.yaml configs/config.yaml
+[ -e .env ] || [ -L .env ] || cp .example.env .env
 ```
 
-然后按需编辑 `configs/config.yaml`：
+以下示例展示了如何自定义 `configs/config.yaml`。
 
 ```yaml
 server:
@@ -368,7 +362,7 @@ codex exec --json --image ./1.png -- '$imagegen 保留主体构图和姿态，�
 
 集成方应遵守这个最小契约：
 
-1. 在调用前定位配置工作目录：优先使用 `IMGEN_REPO_ROOT`；否则从当前目录向上查找包含 `configs/config.yaml` 且包含 `./imgen`、`build.sh` 或 `go.mod` 的目录；再尝试用户明确提供的安装路径。不要扫描整个文件系统。
+1. 按[工作目录查找规则](.agents/skills/imgen/references/imgen-usage.md#finding-repo-root-or-config-cwd)定位可信目录。调用方指定了 `IMGEN_REPO_ROOT` 时，先验证该目录，无效就停止。未指定时，从可信的当前目录向上查找，再检查用户提供的安装路径。源码目录没有 YAML 文件时，可通过 `go.mod` 中的 codex-imgen 模块名和 `cmd/imgen` 目录共同确认。不要扫描整个文件系统。
 2. 从该目录运行 `./imgen --json ...`，或服务模式下运行 `./imgen get --json <job-id>`。
 3. OpenClaw/TG 场景建议通过 `IMGEN_DELIVERY_DIR` 或 `backend.delivery_dir` 把图片复制到 OpenClaw 可发送的 workspace/media 目录，并用 `delivery_max_files` 管理历史投递文件。需要在核实交付后清理单张源图时再开启 `cleanup_source_thread_dir`。
 4. 同步生成成功必须满足 `ok: true` 且期望数量的 `images[].path` 非空；服务任务完成后从 `images[].path` 读取最终文件。
