@@ -21,7 +21,7 @@ Turn an illustration into a **16:10 Mac wallpaper**. Extend the background on bo
   <sub>← gpt-image-2.0　 ·　 2880 × 1800　 ·　 gpt-image-2.6-sunburst →</sub>
 </p>
 
-Both used the same prompt, source and mask. The left keeps the bright backlight, while the right adds foliage and roof detail.
+This comparison used a mask to extend only the sides while protecting the center. Both runs used the same prompt, source and mask. The left keeps the bright backlight, while the right adds foliage and roof detail.
 
 <details>
 <summary>View the shared prompt and generation settings</summary>
@@ -110,6 +110,8 @@ Fill in `configs/config.yaml` before using service mode, custom backend settings
 
 Note: the binary reads `configs/config.yaml` from the current working directory. Adding the binary to `PATH` does not remove that requirement.
 
+Running `./imgen` without arguments or with `help`, `-h` or `--help` prints help without loading configuration or invoking a backend. Use `./imgen -- help` only when you intend to generate from the literal prompt `help`. A prompt must contain non-whitespace text. A missing, null or blank prompt rejects the entire realtime frame before generation.
+
 ## Skill Sync
 
 `.agents/skills/imgen/` is the canonical skill source, and `.openclaw/skills/imgen/` is the repository OpenClaw mirror. `skill-sync` always manages `~/.agents/skills/imgen/`. It manages `~/.openclaw/workspace/skills/imgen/` only when `~/.openclaw/` already exists, and `~/.claude/skills/imgen/` only when `~/.claude/` already exists. Missing optional runtime directories are skipped and are not created.
@@ -188,7 +190,7 @@ scheduler:
   max_count_per_job: 10 # Maximum image count for one submit async job
   maintenance_interval: 5m # Background maintenance interval
   task_lease_timeout: 30m # Background task lease timeout
-  max_attempts: 3 # Maximum retry attempts per image in submit async jobs
+  max_attempts: 3 # Total Codex startup attempts, including the first
 
 backend:
   type: built_in_codex # Use local Codex CLI with the built-in $imagegen skill
@@ -198,8 +200,8 @@ backend:
   cwd: "" # Codex CLI working directory; empty uses the current process directory
   timeout: 90s # Timeout for one Codex/imagegen invocation
   delivery_dir: "" # Optional: copy generated images there; OpenClaw/TG can point this at an allowed workspace/media directory
-  delivery_max_files: 200 # Max files to retain in delivery_dir when set; 0 disables automatic cleanup
-  cleanup_source_thread_dir: false # When delivery_dir is set and copying succeeds, delete the source Codex generated_images thread directory for this image
+  delivery_max_files: 200 # Codex retention target, protecting active batches. Use 0 to disable cleanup
+  cleanup_source_thread_dir: false # Remove the unchanged single source and empty directory after verifying delivery
   prompt:
     prefix: "$imagegen" # Prefix prepended to every prompt
     prelude: | # Fixed prompt prelude for default style/output constraints
@@ -240,7 +242,7 @@ Configuration fields:
 - `scheduler.max_count_per_job`: maximum image count for one async job; larger `--count` input is clamped to this value.
 - `scheduler.maintenance_interval`: service-mode maintenance interval for checks, failure progression, and failure notification.
 - `scheduler.task_lease_timeout`: running-task lease timeout used to detect expired work.
-- `scheduler.max_attempts`: maximum generation attempts per image in async jobs.
+- `scheduler.max_attempts`: total startup attempts per image for synchronous and submitted Codex jobs. Only a confirmed failure to launch the child process permits another attempt. Once the process starts, even a nonzero exit with no output can represent a billed request. Images API calls are never replayed.
 - `realtime.enabled`: whether to enable the WebSocket realtime generation endpoint.
 - `realtime.max_sessions`: maximum active WebSocket generation sessions at the same time.
 - `realtime.max_items_per_session`: maximum items in one WebSocket `generate.start` frame.
@@ -254,8 +256,10 @@ Configuration fields:
 - `backend.cwd`: Codex CLI working directory. If empty, the current process working directory is used. `~/` is expanded.
 - `backend.timeout`: timeout for one Codex/imagegen invocation. Increase it if generation frequently times out.
 - `backend.delivery_dir`: optional delivery directory. When set, generated images are copied there and the copied path is returned. OpenClaw/TG can point this at an allowed workspace/media directory.
-- `backend.delivery_max_files`: maximum retained files in `delivery_dir` when set. Defaults to `200`; set `0` to disable automatic cleanup.
-- `backend.cleanup_source_thread_dir`: defaults to `false`; when set to `true`, deletes the source Codex `generated_images/<thread-id>` directory for this image only after `delivery_dir` copying succeeds.
+- Codex uses a private snapshot of each reference within a batch, with a 32 MiB limit per file. Relative paths use the calling directory first and fall back to `backend.cwd` only if missing. A batch never switches to a namesake in the other directory.
+- `backend.delivery_max_files` defaults to 200. Set it to 0 to disable cleanup. Only Codex deliveries whose contents match the SHA-256 digest in their filename are eligible. Edited images, API outputs, older names and unrelated files are preserved. Active batches and references in use can temporarily exceed the target. Readers pin their inputs across output directories and backends. Cleanup skips busy files without waiting. A batch uses the real directory selected at first delivery. Markers left after a crash, an output write failure or an unrecorded success protect the batch for manual inspection.
+- `backend.cleanup_source_thread_dir` defaults to false. When enabled, cleanup verifies the delivered copy and removes only the unchanged single source image and empty directory of the new Codex thread. Ambiguous or multiple files are preserved. Timeout recovery accepts only a single valid PNG from the new thread.
+- On macOS and Linux, cleanup moves each candidate into a private subdirectory and verifies its identity and contents again. If the original name is taken, the new file is kept. Inspect any `.imgen-cleanup-*/` directories left by a conflict or interruption before restoring their contents. Cleanup skips files on volumes without safe move support. Windows deletes through the verified file handle.
 - `backend.prompt.prefix`: prefix automatically prepended to prompts, usually `$imagegen`.
 - `backend.prompt.prelude`: fixed prompt prelude for default style and output constraints.
 - `email.enabled`: whether to enable maintenance failure email notification.
@@ -288,24 +292,33 @@ Codex CLI and `$imagegen` remain the default. To select an image model or use a 
 ```
 
 - Set `backend.type` for the default. Each of `backend.openai` and `backend.relay` accepts `model`, `quality` and `size`. Override them with `--image-model`, `--quality` or `--size` according to provider support. Agent model, reasoning effort and Codex prompt wrappers apply only to Codex.
-- Use an HTTPS relay base with or without a trailing `/v1`. HTTP is allowed only on loopback IPs. The service must accept Bearer auth, JSON generations and multipart edits, returning one PNG in `data[0].b64_json`. Use local PNG, JPEG or WebP references up to roughly 32 MiB combined.
+- Use an HTTPS relay base with or without a trailing `/v1`. HTTP is allowed only on loopback IPs. The service must accept Bearer auth, JSON generations and multipart edits, returning one image in `data[0].b64_json`. Requests specify PNG. Returned PNG, JPEG and static WebP images are fully decoded for validation and saved unchanged with the detected extension (32 MiB and 24 million pixels maximum). Use local PNG, JPEG or WebP references up to roughly 32 MiB combined.
 - Each output uses a single non-streaming request. API failures and timeouts are never automatically replayed. Check billing before resubmitting. Sync JSON and job lookups include `images[].usage` when supplied by the upstream. Files go to `backend.delivery_dir` or the data directory's `images/` folder. The Codex delivery file limit does not prune API outputs.
 - Keep the relay address and key together in the process environment or together in the local `.env`. A partial batch exits with a nonzero status and includes the completed paths and usage in JSON. Check failed items before retrying.
 - For API-backed `serve`, set the same separate random `IMGEN_SERVICE_TOKEN` of at least 24 characters on the server and its clients. Never reuse a provider key. The CLI sends it automatically. HTTP and WebSocket clients use Bearer authentication. Synchronous calls need no local service token.
 - API-backed servers bind to a loopback IP and select a profile at startup. Clients cannot set endpoints or credentials. `submit` uses the running service's settings. Realtime reference images must be inside the configured staging directory. Keep this local service private.
 
-### Masked edits and outpainting
+### Restoration, outpainting and masked edits
 
-For a local edit, pass one PNG and a matching PNG mask. Fully transparent pixels mark the area to change. Keep the rest opaque. A black-and-white image without transparency will fail validation.
+- **Restore or deblur** the whole image with `--image` alone. If the image has already been extended, restore it without adding margins or pasting the blurry original back. Resize locally when the aspect ratio and clarity already meet the goal.
+- **Extend and restore** in one request. Fit the entire source proportionally in the center of a transparent canvas with the target aspect ratio. Pass the canvas as a single `--image`. Its transparent margins need no separate `--mask`. Whole-image generation can redraw faces, text and logos. Check them before delivery.
+- **Use a mask** only for an explicit mask request, a local change or strict protection while extending the edges. Supply matching PNGs with a fully transparent edit region and opaque protected region in the mask. For pixel accuracy, composite the protected area back locally and inspect the seams.
+
+Choose just one of these examples if you already selected the relay. Choose size and model for the task. Never switch to a paid route or add a second request automatically.
 
 ```bash
-./imgen --backend relay --json --image ./canvas.png --mask ./mask.png \
-  "Extend the scenery into the transparent margins. Keep the original framing."
+# Extend and restore a wallpaper
+./imgen --backend relay --quality high --json --image ./canvas.png \
+  "Extend the scenery into the transparent margins and restore sharpness throughout. Preserve the framing and proportions."
 ```
 
-Use `--backend openai` for direct access. Choose a model and provider that accept masked edits. This flag supports one synchronous input and one output. It is unavailable with built-in Codex, `serve` and `submit`. Ordinary `--image` calls remain unchanged.
+```bash
+# Extend only the edges and protect the original
+./imgen --backend relay --json --image ./canvas.png --mask ./mask.png \
+  "Extend only the scenery in the transparent margins. Keep the original framing."
+```
 
-For outpainting, first fit the full source onto a larger canvas and mark the added margins transparent in the mask. Both files must have identical pixel dimensions. The CLI validates and sends the pair. With the imgen skill, you can ask the agent to prepare them from an original and a target aspect ratio. A model may still change the protected area. For exact preservation, composite the original back over the result and inspect the seams.
+`--mask` requires a compatible model on the selected `openai` or `relay` route, with one synchronous input and one output. It is unavailable with built-in Codex, `serve` and `submit`.
 
 ## Synchronous text-to-image
 
@@ -315,7 +328,7 @@ For outpainting, first fit the full source onto a larger canvas and mark the add
 ./imgen --count 4 --concurrency 2 --json "Kuroneko wearing a maid outfit in a cafe"
 ```
 
-Text mode prints one image path per line. `--json` prints structured output. Automation should treat `ok: true` plus non-empty `images[].path` values as success, not exit code alone.
+Text mode prints one image path per line. `--json` prints structured output. `--count` defaults to 1 and must be positive. Verify `ok: true`, the expected completed count and distinct files that exist and decode fully. Keep partial results and avoid replaying the batch.
 
 ## Synchronous image-to-image
 
@@ -356,7 +369,7 @@ Integrations should follow this minimal contract:
 
 1. Resolve the config working directory before calling the CLI: prefer `IMGEN_REPO_ROOT`; otherwise walk upward from the current directory until finding `configs/config.yaml` plus `./imgen`, `build.sh`, or `go.mod`; then try explicit user-provided install paths. Do not scan the whole filesystem.
 2. Run `./imgen --json ...` from that directory, or use `./imgen get --json <job-id>` in service mode.
-3. For OpenClaw/TG, use `IMGEN_DELIVERY_DIR` or `backend.delivery_dir` to copy images into an OpenClaw-sendable workspace/media directory, and use `delivery_max_files` to cap retained delivery files; explicitly enable `cleanup_source_thread_dir` only when you also want to remove the Codex source thread directory.
+3. For OpenClaw/TG, use `IMGEN_DELIVERY_DIR` or `backend.delivery_dir` to copy images into an OpenClaw-sendable workspace/media directory, and use `delivery_max_files` to manage old deliveries. Enable `cleanup_source_thread_dir` only to remove verified single sources after copying.
 4. Synchronous success requires `ok: true` and non-empty `images[].path` values for the expected images; service jobs expose final files through `images[].path` after completion.
 5. If Telegram reports something like `Media failed`, first check from the Telegram/OpenClaw runtime that `images[].path` exists, is readable, has a valid image format, and is on a shared or copied filesystem.
 
@@ -404,18 +417,34 @@ Submit and query from another terminal:
 ./imgen cancel <job-id>
 ```
 
-To inspect whether a job retried, query the SQLite attempt history:
+For `POST /v1/jobs` and each `generate.start` item, omit `count` to request one image. Explicit values must be positive JSON integers. Zero, negative values and `null` return HTTP 400 or reject the entire WebSocket frame with `session.failed` and `retryable: false` before any item starts. Go request structs omit a zero-valued `Count` when marshaling. Clients that previously sent zero explicitly must omit the field or send 1.
+
+Each CLI `--count` must be positive, even when repeated. Omit `images` or pass an empty array for text-to-image. A null array or a blank or null image path rejects the entire request before dispatch.
+
+**Upgrading a service**. Stop the old process first. Older binaries ignore the database lock. If startup reports unfinished jobs from an unlocked version, verify that the previous service has stopped, then run `./imgen serve --adopt-legacy-jobs` once with the same backend and configuration. This allows recovery without resubmission. Omit the flag on subsequent restarts. Never run both versions against the same database.
+
+Use a regular SQLite file path for each service. A second server cannot claim the same database. On Unix, leave its adjacent `.serve.lock` file in place. Each CLI submission stages a fresh snapshot of its inputs. The server supplies omitted concurrency and applies both per-job and shared limits. Cancellation preserves completed images. Completed, partially successful and failed jobs return HTTP 409. Repeating a cancellation emits no further event.
+
+Service clients refuse redirects. Check for an existing job before considering a new submission after a redirect or an uncertain response. The server holds up to 128 reference file handles across queued and active batches. At capacity, extra inputs cause HTTP 429 (`reference_capacity`) before job creation or rejection of the entire realtime frame before generation. Cancellation prevents further launches. Already submitted requests may still be billed.
+
+The CLI waits up to 30 seconds for a service response and accepts up to 4 MiB of metadata. A timeout or malformed reply can leave submission uncertain. Check existing jobs before retrying. The CLI removes its own unchanged input snapshots only when it can confirm the request was never sent or the service rejected it before creating a job. It keeps inputs for accepted and uncertain jobs.
+
+If cancellation cannot be confirmed, dispatch stops while the service reconciles the stored state. Look up the job before taking further action. Recovery also closes pending images and attempts left under terminal jobs by older versions without reopening those jobs. If a delivery directory changes during a request, check the original directory for a retained `.part` file. Verify its contents before use.
+
+Startup and periodic maintenance close abandoned jobs once all running leases expire. If periodic maintenance is disabled, startup closes them immediately. Recovery decodes saved outputs, verifies the content digest in newer Codex filenames and counts each file once. For unfinished legacy jobs, it can restore a verified image from the latest successful attempt if no later attempt superseded it. Missing or damaged files do not count toward completion. Legacy relative paths remain in SQLite for manual inspection. Recovery cannot safely resolve them after a working directory change. Cancelled jobs keep verified successes and close unfinished items. No generation request is replayed. Transient write failures at job startup, image registration or job completion retry only the database operation. Check files and billing before considering a new request.
+
+For existing jobs, set `db` to the server's configured `storage.sqlite_path`, falling back to `imgen.db` under `storage.data_dir`. Inspect attempts in read-only mode.
 
 ```bash
-sqlite3 .data/imgen.db \
-  "select job_id,image_index,attempt,status,duration_ms,path,last_error from job_image_attempts where job_id='<job-id>' order by image_index,attempt;"
+sqlite3 -readonly "$db" \
+  "select job_id,image_index,attempt,status,duration_ms from job_image_attempts where job_id='<job-id>' order by image_index,attempt;"
 ```
 
 To locate which part of one Codex CLI invocation is slow, inspect phase details:
 
 ```bash
-sqlite3 .data/imgen.db \
-  "select image_index,attempt,phase,elapsed_ms,detail from job_image_attempt_phases where job_id='<job-id>' order by image_index,attempt,occurred_at_ms;"
+sqlite3 -readonly "$db" \
+  "select image_index,attempt,phase,elapsed_ms from job_image_attempt_phases where job_id='<job-id>' order by image_index,attempt,occurred_at_ms;"
 ```
 
 Common interpretation:

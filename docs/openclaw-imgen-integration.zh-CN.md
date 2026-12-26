@@ -76,7 +76,7 @@ OpenClaw/TG 集成建议把同步 CLI 的返回路径限制在 OpenClaw 可发�
 IMGEN_DELIVERY_DIR="${OPENCLAW_STATE_DIR:-$HOME/.openclaw}/workspace/imgen" ./imgen --json --count 1 --concurrency 1 "主题，单图"
 ```
 
-如果使用本地配置，建议同时设置 `backend.delivery_max_files` 控制投递目录保留文件数。默认保留 200 个普通文件；设为 0 可关闭自动清理。只有在也希望删除已复制图片对应的 Codex `generated_images/<thread-id>` 原始目录时，才设置 `backend.cleanup_source_thread_dir: true`。
+`backend.delivery_max_files` 默认保留目标为 200 张，设为 0 可关闭自动清理。仅清理能核对内容且未被修改的历史 Codex 投递图片，保留旧命名文件、API 输出和无关文件。活动批次和正在使用的参考图受保护，可暂时超出目标。只有希望在核实投递后删除本次唯一且未变化的源图时，才开启 `backend.cleanup_source_thread_dir`。源图所在的线程目录仅在为空时移除。
 
 ## 执行契约
 

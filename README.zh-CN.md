@@ -21,7 +21,7 @@
   <sub>← gpt-image-2.0　 ·　 2880 × 1800　 ·　 gpt-image-2.6-sunburst →</sub>
 </p>
 
-两次用的提示词、输入图和蒙版完全相同。左图保留大片白色逆光，右图补出了更多枝叶和屋梁。
+这组对比要求严格保留中心画面，只补两侧背景，两次用的提示词、输入图和蒙版完全相同。左图保留大片白色逆光，右图补出了更多枝叶和屋梁。
 
 <details>
 <summary>查看两张图共用的英文提示词和生成参数</summary>
@@ -110,6 +110,8 @@ bash ./build.sh
 
 说明：程序默认从当前工作目录读取 `configs/config.yaml`。即使把二进制加入 `PATH`，也仍然需要在包含 `configs/config.yaml` 的工作目录中运行。
 
+运行 `./imgen` 不带参数，或使用 `help`、`-h`、`--help`，只会显示帮助，不加载配置，也不调用后端。确实要用单词 `help` 作为提示词生成图片时，使用 `./imgen -- help`。提示词须包含非空白文字。实时请求中任一条目的提示词缺失、为 `null` 或仅含空白时，服务会在生成前拒绝整帧。
+
 ## Skill 同步
 
 `.agents/skills/imgen/` 是标准 skill 源目录，`.openclaw/skills/imgen/` 是仓库内 OpenClaw 镜像。`skill-sync` 始终管理 `~/.agents/skills/imgen/`。仅当 `~/.openclaw/` 已存在时才管理 `~/.openclaw/workspace/skills/imgen/`，仅当 `~/.claude/` 已存在时才管理 `~/.claude/skills/imgen/`；缺失的可选运行时目录会被跳过，也不会被创建。
@@ -188,7 +190,7 @@ scheduler:
   max_count_per_job: 10 # submit async 单个 job 最多生成多少张图
   maintenance_interval: 5m # 后台维护任务执行间隔
   task_lease_timeout: 30m # 后台任务租约超时时间
-  max_attempts: 3 # submit async 单张图片失败后的最大重试次数
+  max_attempts: 3 # Codex 进程启动总尝试次数，含首次
 
 backend:
   type: built_in_codex # 使用本机 Codex CLI 调用内置 $imagegen
@@ -198,8 +200,8 @@ backend:
   cwd: "" # Codex CLI 工作目录；为空时使用当前进程工作目录
   timeout: 90s # 单次 Codex/imagegen 调用超时时间
   delivery_dir: "" # 可选：生成后复制图片到该目录；OpenClaw/TG 可指向其允许发送的 workspace/media 目录
-  delivery_max_files: 200 # delivery_dir 非空时最多保留的投递文件数；0 表示不自动清理
-  cleanup_source_thread_dir: false # delivery_dir 非空且复制成功后，是否删除 Codex generated_images 中本次图片所在的 thread 目录
+  delivery_max_files: 200 # Codex 历史投递保留目标，保护活动批次，0 关闭自动清理
+  cleanup_source_thread_dir: false # 核实投递副本后，仅清理未变化的单张源图及空目录
   prompt:
     prefix: "$imagegen" # 自动加到 prompt 前面的前缀
     prelude: | # 固定提示词说明，用于统一默认风格和输出约束
@@ -240,7 +242,7 @@ email:
 - `scheduler.max_count_per_job`：单个异步任务允许生成的最大图片数量；用户传入更大 `--count` 会被限制到该上限。
 - `scheduler.maintenance_interval`：服务模式维护任务执行间隔，用于巡检、失败状态推进和失败通知。
 - `scheduler.task_lease_timeout`：运行中任务租约超时时间，用于判断任务是否过期。
-- `scheduler.max_attempts`：异步任务每张图片最多生成尝试次数。
+- `scheduler.max_attempts`：同步和异步任务每张图的 Codex 进程启动总尝试次数。只有确认进程未启动才允许重试。进程启动后即使异常退出且无输出，也可能已产生费用。Images API 请求不自动重发。
 - `realtime.enabled`：是否启用 WebSocket realtime 生图接口。
 - `realtime.max_sessions`：同时最多允许多少个活跃 WebSocket 生图 session。
 - `realtime.max_items_per_session`：单个 WebSocket `generate.start` 最多包含多少个 item。
@@ -254,8 +256,10 @@ email:
 - `backend.cwd`：Codex CLI 执行工作目录；为空时使用当前进程工作目录，支持 `~/` 展开。
 - `backend.timeout`：单次 Codex/imagegen 调用超时；生成经常超时时可适当调大。
 - `backend.delivery_dir`：可选投递目录；配置后生成图片会先复制到该目录，再返回复制后的路径。OpenClaw/TG 可指向其允许发送的 workspace/media 目录。
-- `backend.delivery_max_files`：`delivery_dir` 非空时最多保留的投递文件数，默认 `200`；设为 `0` 可关闭自动清理。
-- `backend.cleanup_source_thread_dir`：默认 `false`；设为 `true` 后，仅在 `delivery_dir` 非空且复制成功时删除本次图片所在的 Codex `generated_images/<thread-id>` 原始目录。
+- Codex 对每张参考图使用批次私有快照，单张上限 32 MiB。相对路径优先从启动目录查找，找不到才使用 `backend.cwd`，同一批次不会切换到另一目录的同名文件。
+- `backend.delivery_max_files` 默认 200，设为 0 时关闭清理。仅回收内容与文件名中 SHA-256 摘要一致的历史 Codex 投递文件，保留修改过的图片、API 输出、旧命名文件及其他文件。活动批次及参考图可暂时超额。不同投递目录和后端之间也会保护正在读取的参考图，清理时跳过占用中的文件。同一批次固定使用首次投递时解析出的真实目录。异常退出、输出路径写入失败或无法登记成功图片时，保留批次标记供人工核对。
+- `backend.cleanup_source_thread_dir` 默认关闭。开启后，正常退出须确认是本次新会话的唯一有效图片，核对投递副本和源文件后才会删除未变化的源图和空目录。多文件或内容存疑时保留现场。超时恢复仅接受本次新会话的单张有效 PNG。
+- macOS 和 Linux 清理前会将候选文件移入同目录下的私有子目录，再核对文件身份和内容。原名已被占用时不会覆盖新文件。遇到同名冲突或异常退出，可能留有 `.imgen-cleanup-*/`，请先核对其中的原文件再决定是否恢复。文件系统不支持安全移动时跳过清理。Windows 用已核验的文件句柄删除。
 - `backend.prompt.prefix`：自动加到提示词前面的前缀，通常保持 `$imagegen`。
 - `backend.prompt.prelude`：固定提示词说明，用于统一默认风格和输出约束。
 - `email.enabled`：是否启用维护失败邮件通知。
@@ -288,24 +292,33 @@ email:
 ```
 
 - 用 `backend.type` 选择默认后端，用 `backend.openai` 或 `backend.relay` 设置 `model`、`quality`、`size`。运行时可用 `--image-model`、`--quality`、`--size` 覆盖。请按渠道选择支持的参数。原有 `backend.model`、推理强度和 Codex 提示词前缀只用于 Codex。
-- 中转基础地址可带或不带末尾的 `/v1`。需要 HTTPS，仅本机回环 IP 可用 HTTP。兼容服务须支持 Bearer 认证、JSON 文生图和 multipart 图生图，并返回单张 PNG 的 `data[0].b64_json`。本地参考图支持 PNG、JPEG、WebP，上传合计限制约 32 MiB。
+- 中转基础地址可带或不带末尾的 `/v1`。需要 HTTPS，仅本机回环 IP 可用 HTTP。兼容服务须支持 Bearer 认证、JSON 文生图和 multipart 图生图，并在 `data[0].b64_json` 返回一张图片。请求格式为 PNG，收到 PNG、JPEG 或静态 WebP 时会完整解码校验，按实际格式保存原始字节（上限 32 MiB、2400 万像素）。本地参考图支持 PNG、JPEG、WebP，上传合计限制约 32 MiB。
 - 每张图发一个非流式请求。付费请求失败或超时不自动重发，重新提交前请先核对账单。同步 `--json` 及任务查询的 `images[].usage` 仅展示上游提供的 token 数。图片存入 `backend.delivery_dir`，未配置时存入数据目录的 `images/`。API 文件不会按 Codex 投递文件数自动清理。
 - 中转地址和令牌需一起设置在进程环境中，或一起写入同一份本机 `.env`。同步批量请求部分失败时退出码非零，已完成的文件路径和用量仍在 JSON 中，只需检查失败项。
 - API 后端的 `serve` 还需独立的 `IMGEN_SERVICE_TOKEN`（至少 24 个字符，建议使用随机生成的长令牌）。在本机服务和客户端设置相同值，勿复用任何上游 Key。CLI 自动传递，直接访问 HTTP 和 WebSocket 时使用 Bearer 认证。同步模式无需本地服务令牌。
 - 服务模式在启动时选定渠道，只监听回环 IP，不允许调用者传入地址或密钥。`submit` 沿用服务端设置，实时请求的参考图必须在配置的图片暂存目录内。请勿将本地服务转发到公网。
 
-### 蒙版编辑与扩图
+### 高清修复、扩图与局部编辑
 
-局部修改时，传一张 PNG 原图和一张同尺寸的 PNG 蒙版。要修改的区域设为完全透明，要保留的区域设为不透明。没有透明区域的黑白图无法通过校验。
+- **高清修复或去模糊**默认只传 `--image`，让模型修复整张图。已经扩过的图片直接修复，不再加边，也不要把模糊原图贴回。比例已匹配、清晰度足够且只需缩放时，在本地处理。
+- **改比例并补边、修复**时，先保持原图比例，把完整画面居中放入目标比例的透明画布，再用一次 `--image` 同时补边和修复。透明边缘属于输入画布，无需单独的 `--mask`。整图生成可能重绘人脸、文字和标志，交付前逐项核对。
+- **明确要求蒙版、限定局部修改，或严格保护主体只补边**时，才使用 `--mask`。输入和蒙版须为同尺寸 PNG。蒙版的编辑区完全透明，保护区不透明。若要求像素级保真，生成后在本地贴回受保护区域并检查接缝。
+
+以下是两种互斥的示例，前提是已选用中转。按需求只运行其中一条，尺寸和模型按本次任务确定。不要自动切换付费渠道或追加第二次请求。
 
 ```bash
+# 补边并修复整张壁纸
+./imgen --backend relay --quality high --json --image ./canvas.png \
+  "自然延伸透明边缘的背景，修复整图模糊，保持主体构图和比例。"
+```
+
+```bash
+# 严格保留原图，只补边
 ./imgen --backend relay --json --image ./canvas.png --mask ./mask.png \
   "只在透明边缘延伸背景，保持原有构图和主体位置。"
 ```
 
-官方直连改用 `--backend openai`。请确认所选模型和渠道支持蒙版编辑。`--mask` 仅用于同步单图输入、单图输出，内置 Codex、`serve` 和 `submit` 不支持。普通 `--image` 调用保持原样。
-
-扩图时，先把完整原图等比放到目标画布上，在蒙版中把新增边缘设为透明。画布和蒙版的像素尺寸必须一致。命令行负责校验和发送这两个文件。使用 imgen skill 时，可以直接告诉 Agent「走中转，保留完整原图，扩成 16:10 壁纸」，由 Agent 准备画布和蒙版。模型仍可能修改保护区域，若要求精确保留原图，可在生成后将原图合回并检查接缝。
+`--mask` 仅支持所选渠道和模型允许蒙版编辑的同步 `relay` 或 `openai` 请求，限单图输入、单图输出。内置 Codex、`serve` 和 `submit` 不支持。
 
 ## 同步文生图
 
@@ -315,7 +328,7 @@ email:
 ./imgen --count 4 --concurrency 2 --json "五更琉璃，穿着女仆装在咖啡馆"
 ```
 
-默认 text 模式会一行输出一个图片路径；`--json` 会输出结构化结果。自动化调用应以 `ok: true` 且 `images[].path` 非空作为成功标准，不要只看退出码。
+默认 text 模式会一行输出一个图片路径；`--json` 会输出结构化结果。`--count` 默认 1，显式传值须为正整数。自动化调用须确认 `ok: true`、完成数与预期一致、不同路径对应的文件存在且能完整解码。失败时保留和核对已交付项，不要整批重发。
 
 ## 同步图生图
 
@@ -356,7 +369,7 @@ codex exec --json --image ./1.png -- '$imagegen 保留主体构图和姿态，�
 
 1. 在调用前定位配置工作目录：优先使用 `IMGEN_REPO_ROOT`；否则从当前目录向上查找包含 `configs/config.yaml` 且包含 `./imgen`、`build.sh` 或 `go.mod` 的目录；再尝试用户明确提供的安装路径。不要扫描整个文件系统。
 2. 从该目录运行 `./imgen --json ...`，或服务模式下运行 `./imgen get --json <job-id>`。
-3. OpenClaw/TG 场景建议通过 `IMGEN_DELIVERY_DIR` 或 `backend.delivery_dir` 把图片复制到 OpenClaw 可发送的 workspace/media 目录，并用 `delivery_max_files` 控制投递目录最多保留的文件数；需要清理 Codex 原始 thread 目录时再显式开启 `cleanup_source_thread_dir`。
+3. OpenClaw/TG 场景建议通过 `IMGEN_DELIVERY_DIR` 或 `backend.delivery_dir` 把图片复制到 OpenClaw 可发送的 workspace/media 目录，并用 `delivery_max_files` 管理历史投递文件。需要在核实交付后清理单张源图时再开启 `cleanup_source_thread_dir`。
 4. 同步生成成功必须满足 `ok: true` 且期望数量的 `images[].path` 非空；服务任务完成后从 `images[].path` 读取最终文件。
 5. 如果 Telegram 返回类似 `Media failed`，优先在 Telegram/OpenClaw 所在环境检查 `images[].path` 是否存在、可读、格式有效，并确认两边共享同一文件系统或已复制文件。
 
@@ -404,18 +417,34 @@ codex exec --json --image ./1.png -- '$imagegen 保留主体构图和姿态，�
 ./imgen cancel <job-id>
 ```
 
-如需排查某个任务是否发生重试，可以查看 SQLite 中的 attempt 明细：
+`POST /v1/jobs` 的 `count` 和 `generate.start` 的 `items[].count` 省略时默认生成 1 张。显式传值只接受正整数。传入 0、负数、`null` 等非法值时，HTTP 返回 400，WebSocket 在启动任何图片前拒绝整帧，返回 `session.failed` 和 `retryable: false`。Go 请求结构体的零值 `Count` 会在序列化时省略。旧客户端若显式发送 0，请改为省略字段或传 1。
+
+CLI 重复传入 `--count` 时，每个值都必须是正整数。文生图可以省略 `images` 或传空数组。数组为 `null`、路径为空白或 `null` 时，整次请求在启动前拒绝。
+
+**升级服务前先停止旧进程**。旧版本不认识数据库锁。若启动提示有未结束的旧版任务，在确认旧进程已停止后，沿用原后端和配置执行一次 `./imgen serve --adopt-legacy-jobs`。该选项只接管旧任务的收尾，不重发生图请求。后续正常重启省略此选项。禁止新旧版本同时使用同一个数据库。
+
+每个服务使用独立的 SQLite 文件路径，同一文件只允许一个服务实例使用。Unix 下请保留旁边的 `.serve.lock` 文件。`submit` 每次为参考图创建独立快照，未指定并发时采用服务端默认值。单任务上限与共享队列上限同时生效。`cancel` 保留已完成图片，已完成、部分成功或失败的任务返回 HTTP 409。重复取消已取消的任务不会再发事件。
+
+服务客户端拒绝跟随重定向。收到重定向或结果不明时，先核查已有任务，避免重复提交。服务进程最多同时为排队任务和活动批次保留 128 个参考图文件句柄。超出时，新提交会在创建任务前收到 HTTP 429（`reference_capacity`），实时请求会在生成前拒绝整帧。取消任务可以阻止后续进程启动，已经发出的请求仍可能计费。
+
+CLI 等待服务响应的默认上限为 30 秒，响应元数据上限为 4 MiB。超时或响应异常时，任务可能已创建，请先查询已有任务。只有确认请求尚未发出，或服务在建任务前明确拒绝时，CLI 才回收本次创建且未被替换或改写的参考图快照。已受理或结果不明的任务会保留快照。
+
+取消结果无法确认时，服务会停止派发新请求，并在数据库恢复后收尾。请先查询任务状态。旧版本遗留在终态任务下的待处理图片和执行记录也会收尾，父任务不会重新开启。投递过程中目录被替换时，原目录可能留有 `.part` 文件，使用前须核实内容。
+
+服务启动和定期维护时会收尾无人接管的任务。仍有运行项时等租约到期，关闭定期维护时在启动时直接收尾。恢复时重新解码已交付的文件，并核对新版 Codex 投递文件名中的内容摘要。未结束的旧任务若有可核实的最新成功记录，可以找回已落盘的成果。同一文件只计一次，缺失、损坏或只记录了相对路径的图片不计入完成数。旧版相对路径仅保留在数据库中供人工核对，避免重启后在其他工作目录误认同名图片。已取消任务保留有效成果，其余项按取消收尾。任务启动、成功图片登记或终态保存短暂失败时只重试数据库操作，不重发生图请求。结果不明时先核对文件和扣费。
+
+排查重试时，按服务端配置将 `db` 设为已有的 `storage.sqlite_path`，留空时取 `storage.data_dir` 下的 `imgen.db`。只读查看 attempt 记录。
 
 ```bash
-sqlite3 .data/imgen.db \
-  "select job_id,image_index,attempt,status,duration_ms,path,last_error from job_image_attempts where job_id='<job-id>' order by image_index,attempt;"
+sqlite3 -readonly "$db" \
+  "select job_id,image_index,attempt,status,duration_ms from job_image_attempts where job_id='<job-id>' order by image_index,attempt;"
 ```
 
 如需进一步判断单次 Codex CLI 调用慢在哪个阶段，可以查看 phase 明细：
 
 ```bash
-sqlite3 .data/imgen.db \
-  "select image_index,attempt,phase,elapsed_ms,detail from job_image_attempt_phases where job_id='<job-id>' order by image_index,attempt,occurred_at_ms;"
+sqlite3 -readonly "$db" \
+  "select image_index,attempt,phase,elapsed_ms from job_image_attempt_phases where job_id='<job-id>' order by image_index,attempt,occurred_at_ms;"
 ```
 
 常见判断方式：
