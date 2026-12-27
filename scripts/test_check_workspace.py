@@ -3,17 +3,22 @@
 from pathlib import Path
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 PYTHON = [sys.executable, "-B", "-c"]
 SETUP = """import os, sys
 from pathlib import Path
 work = Path(os.environ["IMGEN_CHECK_DIR"])
-assert all(not os.getenv(key, "").startswith(str(work)) for key in ("GOTMPDIR", "TMPDIR"))
+tmp = Path(os.environ["TMPDIR"])
+assert tmp == Path(os.environ["GOTMPDIR"]) and tmp.is_dir()
+assert tmp.name == "work" and tmp.parent.name == work.parent.name
+assert work.parents[3] not in tmp.parents
 assert os.environ["PYTHONDONTWRITEBYTECODE"] == "1"
 """
 
@@ -22,7 +27,14 @@ class CheckWorkspaceTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.repo = Path(temp.name).resolve()
+        self.base = Path(temp.name).resolve()
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        self.system = self.base / "tmp"
+        self.system.mkdir(mode=0o700)
+        env = patch.dict(os.environ, TMPDIR=str(self.system), GOTMPDIR=str(self.base))
+        env.start()
+        self.addCleanup(env.stop)
         self.dist = self.repo / ".dist"
         self.pool = self.dist / "checks-v1"
         script = self.repo / "scripts/check-workspace.py"
@@ -40,11 +52,17 @@ class CheckWorkspaceTests(unittest.TestCase):
         prefix = marker.read_text().rsplit(" ", 1)[0]
         marker.write_text(f"{prefix} {int(time.time()) - 7 * 86400 - 1}\n")
 
+    def temp_pool(self):
+        pool, = self.system.glob("codex-imgen-*")
+        return pool
+
     def test_success_and_failure(self):
-        self.check('(work / "file").write_text("mock")')
+        self.check('(work / "file").write_text("mock"); (tmp / "file").write_text("go")')
         self.assertEqual(list(self.pool.iterdir()), [])
+        self.assertEqual(list(self.temp_pool().iterdir()), [])
         self.check('(work / "image").write_text("mock"); sys.exit(17)', 17)
         run, = self.pool.iterdir()
+        self.assertEqual(list(self.temp_pool().iterdir()), [])
         self.assertEqual({f.name for f in run.iterdir()}, {".imgen-check", "failure.json"})
         self.assertEqual((run / "failure.json").read_text(), '{"exit_code":17}\n')
         self.check()
@@ -68,6 +86,95 @@ class CheckWorkspaceTests(unittest.TestCase):
         self.check()
         self.assertFalse(run.exists())
 
+    def test_temp_pool_boundaries(self):
+        sentinel = self.system / "go-build-old"
+        sentinel.write_text("keep")
+        self.check('(tmp / "link").symlink_to(tmp.parents[2] / "go-build-old")')
+        self.assertEqual(sentinel.read_text(), "keep")
+        pool = self.temp_pool()
+        unknown = pool / ("1" * 32)
+        unknown.mkdir(mode=0o700)
+        (unknown / "work").mkdir()
+        self.check()
+        self.assertTrue(unknown.exists())
+        pool.rename(self.base / "old")
+        pool.symlink_to(self.repo)
+        self.check(code=1)
+        self.assertTrue(pool.is_symlink())
+        self.assertEqual(sentinel.read_text(), "keep")
+        for invalid in (self.repo, self.repo.with_name("REPO"), "relative/tmp"):
+            with patch.dict(os.environ, TMPDIR=str(invalid)):
+                self.check(code=1)
+        alias = self.base / "alias"
+        alias.symlink_to(self.system)
+        with patch.dict(os.environ, TMPDIR=str(alias)):
+            self.check(code=1)
+
+    @unittest.skipUnless(shutil.which("go"), "Go toolchain required")
+    def test_go_timeout_and_interrupted_run(self):
+        # No network, real credentials, module dependencies or project code.
+        (self.repo / "go.mod").write_text("module scratch\n\ngo 1.21\n")
+        (self.repo / "scratch_test.go").write_text(r"""
+package scratch
+
+import (
+    "os"
+    "strings"
+    "testing"
+    "time"
+)
+
+func TestHang(t *testing.T) {
+    fixture := t.TempDir()
+    loose, err := os.MkdirTemp("", "loose-")
+    if err != nil { t.Fatal(err) }
+    paths := []string{os.TempDir(), os.Getenv("GOTMPDIR"), fixture, loose}
+    if err := os.WriteFile("pending", []byte(strings.Join(paths, "\n")), 0600); err != nil { t.Fatal(err) }
+    if err := os.Rename("pending", "probe"); err != nil { t.Fatal(err) }
+    time.Sleep(time.Minute)
+}
+""")
+        go = self.wrapper + ["go", "test", "-count=1"]
+        env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local", GOPROXY="off", GOFLAGS="")
+        probe = self.repo / "probe"
+        result = subprocess.run(go + ["-timeout=200ms"], cwd=self.repo, env=env,
+                                capture_output=True, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"test timed out", result.stdout)
+        temp, gotmp, fixture, loose = map(Path, probe.read_text().splitlines())
+        self.assertEqual(temp, gotmp)
+        self.assertEqual(temp.parent.parent, self.temp_pool())
+        self.assertNotIn(self.repo, temp.parents)
+        for path in (fixture, loose):
+            self.assertIn(temp, path.parents)
+            self.assertFalse(path.exists())
+        self.assertEqual(list(self.temp_pool().iterdir()), [])
+        probe.unlink()
+
+        with subprocess.Popen(go + ["-timeout=1m"], cwd=self.repo, env=env,
+                              start_new_session=True, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as proc:
+            try:
+                deadline = time.monotonic() + 30
+                while not probe.exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(probe.exists())
+                temp, _, fixture, loose = map(Path, probe.read_text().splitlines())
+                self.assertTrue(fixture.exists() and loose.exists())
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=10)
+        self.check()
+        self.assertTrue(fixture.exists() and loose.exists())
+        self.expire(temp.parent)
+        self.expire(self.pool / temp.parent.name)
+        with (loose / "open").open("w"):
+            self.check()
+            self.assertTrue(temp.exists())
+        self.check()
+        self.assertEqual(temp.exists(), shutil.which("lsof") is None)
+
     def test_transient_descendant_lease(self):
         command = """
 import subprocess
@@ -78,6 +185,7 @@ subprocess.Popen(["sleep", "0.25"], close_fds=False, stdin=subprocess.DEVNULL,
         self.assertEqual(list(self.pool.iterdir()), [])
         self.check(command + "sys.exit(17)", 17)
         run, = self.pool.iterdir()
+        self.assertEqual(list(self.temp_pool().iterdir()), [])
         self.assertEqual({f.name for f in run.iterdir()}, {".imgen-check", "failure.json"})
 
     def test_persistent_lease_reports_incomplete_cleanup(self):
