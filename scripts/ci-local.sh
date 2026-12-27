@@ -16,7 +16,7 @@ run_checks() {
   local dir=$1
 
   printf '==> gofmt\n'
-  unformatted=$(find "$dir" -name '*.go' -type f -print0 | xargs -0 gofmt -l)
+  unformatted=$(find "$dir" -path "$repo_root/.dist" -prune -o -name '*.go' -type f -print0 | xargs -0 gofmt -l)
   if [[ -n "$unformatted" ]]; then
     printf '%s\n' "$unformatted"
     exit 1
@@ -29,23 +29,34 @@ run_checks() {
   go -C "$dir" test ./...
 
   printf '==> build\n'
-  (cd "$dir" && bash ./build.sh)
+  if [[ "$dir" == "$repo_root" ]]; then
+    go -C "$dir" build -o "$IMGEN_CHECK_DIR/bin/" ./cmd/imgen ./cmd/skill-sync
+  else
+    (cd "$dir" && bash ./build.sh)
+  fi
 }
 
-case "$mode" in
-  clean)
-    tmpdir=$(mktemp -d)
-    trap 'rm -rf "$tmpdir"' EXIT
-    git -C "$repo_root" ls-files -z | tar -C "$repo_root" --null -T - -cf - | tar -x -C "$tmpdir"
-    run_secret_scan "$tmpdir"
-    run_checks "$tmpdir"
-    ;;
-  worktree)
-    run_secret_scan "$repo_root"
-    run_checks "$repo_root"
-    ;;
-  *)
-    printf 'usage: %s [clean|worktree]\n' "$0" >&2
-    exit 2
-    ;;
-esac
+run_ci() {
+  local dir=$repo_root
+  if [[ "$mode" == clean ]]; then
+    dir="$IMGEN_CHECK_DIR/source"
+    mkdir "$dir"
+    git -C "$repo_root" ls-files -z | tar -C "$repo_root" --null -T - -cf - | tar -x -C "$dir"
+  fi
+  run_secret_scan "$dir"
+  python3 -B "$script_dir/test_check_workspace.py"
+  run_checks "$dir"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "$mode" in
+    clean|worktree)
+      exec python3 -B "$script_dir/check-workspace.py" -- \
+        bash -c 'source "$2"; run_ci' ci-local "$mode" "$script_dir/ci-local.sh"
+      ;;
+    *)
+      printf 'usage: %s [clean|worktree]\n' "$0" >&2
+      exit 2
+      ;;
+  esac
+fi

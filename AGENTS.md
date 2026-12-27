@@ -1,0 +1,5 @@
+# Local checks
+
+- Run ordinary Go tests with their existing `t.TempDir()` cleanup. For offline manual checks, wrap the foreground command in `python3 -B scripts/check-workspace.py -- COMMAND ...` and direct all disposable outputs to `$IMGEN_CHECK_DIR`. See CONTRIBUTING.md for examples.
+- Use `bash scripts/ci-local.sh clean` for tracked files or `worktree` to include local Go changes. Keep formal builds, releases, installed binaries, real requests, pending work, user assets, credentials and ledgers outside the scratch area. Never send a real request as part of cleanup or an offline check.
+- Only the wrapper manages its marked runs. Never purge `.dist` or select other directories by age or name. Keep the lock inherited by the foreground command, skip unverifiable entries and never follow links during cleanup. Successful checks discard scratch data immediately. Keep only the exit code and ownership metadata on failure. Reclaim expired inactive runs on the next invocation after seven days, with no background jobs.
