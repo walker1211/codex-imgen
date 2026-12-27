@@ -66,9 +66,9 @@ python3 -B scripts/check-workspace.py -- bash -ec '
 python3 -B scripts/test_check_workspace.py
 ```
 
-The command starts in the caller's directory. The wrapper sets `IMGEN_CHECK_DIR` inside a private run under `.dist/checks-v1/`. It disables Python bytecode writes and preserves the system temporary directory for tests. It does not isolate arbitrary writes or capture stdout or stderr. Keep real requests, assets, configuration, ledgers, pending work and release builds out of this area. Wait for child processes and preserve inherited file descriptors. Ordinary Go tests should continue to use `t.TempDir()`.
+The command starts in the caller's directory. The wrapper sets `IMGEN_CHECK_DIR` inside a private run under `.dist/checks-v1/`. It disables Python bytecode writes and points both `TMPDIR` and `GOTMPDIR` at a second private directory outside the checkout. This covers Go build files, `t.TempDir()` and `os.MkdirTemp("", ...)` without affecting repository discovery. The external pool lives under the caller's original `TMPDIR` (default `/tmp`), scoped by user and checkout path. Use the same absolute temporary base on later invocations to reclaim interrupted runs. The base must be outside the repository and free of custom symbolic links. It does not isolate arbitrary writes or capture stdout or stderr. Keep real requests, assets, configuration, ledgers, pending work and release builds out of this area. Wait for child processes and preserve inherited file descriptors. Ordinary Go tests should continue to use `t.TempDir()`.
 
-On completion the wrapper waits up to five seconds for descendants to release the current run, then discards work. Failed checks retain only the numeric exit code and ownership marker. If the lock remains held or cleanup cannot be verified, the wrapper reports incomplete cleanup and exits with a nonzero status. It never waits for locks on previous runs. Each invocation reclaims inactive marked runs aged seven days or more, including interrupted runs. There is no timer. Expiration uses `lsof` to check open files. If that check is unavailable or inconclusive, the run stays in place. The wrapper skips locked or unverifiable entries and leaves unrelated `.dist` files alone.
+On completion the wrapper waits up to five seconds for descendants to release the current run, then discards work. Failed checks retain only the numeric exit code and ownership marker under `.dist`. If the lock remains held or cleanup cannot be verified, the wrapper reports incomplete cleanup and exits with a nonzero status. It never waits for locks on previous runs. Each invocation reclaims inactive marked runs aged seven days or more, including interrupted runs. There is no timer. Expiration uses `lsof` to check open files. If that check is unavailable or inconclusive, the run stays in place. The wrapper skips locked or unverifiable entries and leaves unrelated `.dist` files alone.
 
 CI also runs a native Windows filesystem job. From the repository root on Windows, use PowerShell 7 to repeat its focused tests for process and reference locks, image cleanup, and directory replacement. The temporary directory must support hard links. The script runs each required case three times and fails if a case is missing or skipped.
 
@@ -76,12 +76,13 @@ CI also runs a native Windows filesystem job. From the repository root on Window
 ./scripts/test-windows-filesystem.ps1
 ```
 
-You can also run focused Go checks while developing:
+For local Go checks use the wrapper, including when selecting individual tests. A direct `go test` bypasses the wrapper's recovery if a process is killed or times out. Standard `go` commands and release builds remain unchanged outside the wrapper.
 
 ```bash
 gofmt -w ./cmd ./internal
-go vet ./...
-go test ./...
+python3 -B scripts/check-workspace.py -- go vet ./...
+python3 -B scripts/check-workspace.py -- go test ./...
+python3 -B scripts/check-workspace.py -- go test ./internal/skillsync -run TestFindRepositoryRoot -count=1
 ```
 
 ## Secret scanning

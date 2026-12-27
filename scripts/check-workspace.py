@@ -1,6 +1,7 @@
 """Run a foreground offline check with private, disposable scratch space (POSIX)."""
 
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -9,10 +10,10 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 REPO = Path(__file__).resolve().parents[1]
-POOL = ".dist/checks-v1"
+POOL = REPO / ".dist/checks-v1"
 TTL = 7 * 24 * 60 * 60
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 OWNER = ".imgen-check"
@@ -43,10 +44,30 @@ def private(fd):
     return info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
 
 
+def temporary_pool():
+    # Keep t.TempDir() outside repository discovery, even for Go versions using GOTMPDIR.
+    base = Path(os.environ.get("TMPDIR") or "/tmp")
+    if base.anchor != "/" or ".." in base.parts:
+        raise ValueError
+    if sys.platform == "darwin" and base.parts[1:2] in (("var",), ("tmp",)):
+        # Use the canonical system locations directly. Refuse all other link components.
+        base = Path("/private").joinpath(*base.parts[1:])
+    checkout = hashlib.sha256(os.fsencode(REPO)).hexdigest()[:16]
+    return base / f"codex-imgen-{os.getuid()}-{checkout}-v1"
+
+
 @contextmanager
-def pool():
-    with directory(None, REPO) as repo, directory(repo, ".dist", create=True) as dist, \
-            directory(dist, "checks-v1", create=True) as root:
+def pool(path, *, create=False):
+    with ExitStack() as stack:
+        root = stack.enter_context(directory(None, "/"))
+        checkout = os.stat(REPO) if path != POOL else None
+        # Only the repository pool may create its parent (.dist).
+        first_new = len(path.parts) - (2 if path == POOL else 1)
+        for index, part in enumerate(path.parts[1:], 1):
+            root = stack.enter_context(directory(root, part, create=create and index >= first_new))
+            # Compare identities to also reject aliases on case-insensitive volumes.
+            if checkout and os.path.samestat(checkout, os.fstat(root)):
+                raise ValueError
         if not private(root):
             raise PermissionError
         yield root
@@ -87,15 +108,15 @@ def empty(work):
             os.unlink(item, dir_fd=work)  # Unlink the local entry, never a link target.
 
 
-def unused(root, name, run):
+def unused(path, root, name, run):
     # The open run directory must show up as a positive control. On macOS
     # lsof may return 1 even when it reports matching open files under +D.
-    with pool() as current, directory(current, name) as candidate:
+    with pool(path) as current, directory(current, name) as candidate:
         if identity(current) != identity(root) or identity(candidate) != identity(run):
             return False
         try:
             result = subprocess.run(
-                ["lsof", "-nP", "-t", "+w", "+D", str(REPO / POOL / name)],
+                ["lsof", "-nP", "-t", "+w", "+D", str(path / name)],
                 capture_output=True, timeout=10,
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -104,9 +125,8 @@ def unused(root, name, run):
                 and result.stdout.splitlines() == [str(os.getpid()).encode()])
 
 
-def lock_for_cleanup(run, wait):
+def lock_for_cleanup(run, deadline):
     # A foreground command can exit slightly before its descendants close their copies.
-    deadline = time.monotonic() + 5 if wait else None
     while True:
         try:
             fcntl.flock(run, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -117,14 +137,14 @@ def lock_for_cleanup(run, wait):
             time.sleep(0.05)
 
 
-def clean(root, name, *, finished=None):
+def clean(path, root, name, *, finished=None, deadline=None):
     if not re.fullmatch("[0-9a-f]{32}", name):
         return
     with directory(root, name) as run:
         if not private(run):
             return
         # Reopen and lock independently. A surviving child may still own the original lock.
-        lock_for_cleanup(run, wait=finished is not None)
+        lock_for_cleanup(run, deadline)
         record = read_record(run, OWNER)
         _, _, _, work_id, raw_time = record.split()
         started = int(raw_time)
@@ -133,7 +153,7 @@ def clean(root, name, *, finished=None):
         if record != marker(run, name, work_id, started) or started <= 0:
             return
         if finished is None:
-            if time.time() - started < TTL or not unused(root, name, run):
+            if time.time() - started < TTL or not unused(path, root, name, run):
                 return
         elif record != finished[0]:
             return
@@ -162,46 +182,64 @@ def clean(root, name, *, finished=None):
         return True
 
 
+def prepare(stack, root, name):
+    os.mkdir(name, 0o700, dir_fd=root)
+    run = stack.enter_context(directory(root, name))
+    fcntl.flock(run, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.mkdir("work", 0o700, dir_fd=run)
+    work = stack.enter_context(directory(run, "work"))
+    record = marker(run, name, identity(work), int(time.time()))
+    write_new(run, OWNER, record)
+    return run, work, record
+
+
 def run_check(command):
-    with pool() as root:
-        for previous in os.listdir(root):
-            try:
-                clean(root, previous)
-            except (OSError, ValueError, RecursionError):
-                continue  # Active, incomplete or unverifiable. Never guess ownership.
+    scratch, temporary = POOL, temporary_pool()
+    with ExitStack() as pools:
+        roots = {p: pools.enter_context(pool(p, create=True)) for p in (scratch, temporary)}
+        for path, root in roots.items():
+            for previous in os.listdir(root):
+                try:
+                    clean(path, root, previous)
+                except (OSError, ValueError, RecursionError):
+                    continue  # Active, incomplete or unverifiable. Never guess ownership.
 
         name = secrets.token_hex(16)
-        os.mkdir(name, 0o700, dir_fd=root)
-        with directory(root, name) as run:
-            fcntl.flock(run, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.mkdir("work", 0o700, dir_fd=run)
-            with directory(run, "work") as work:
-                record = marker(run, name, identity(work), int(time.time()))
-                write_new(run, OWNER, record)
-                scratch = REPO / POOL / name / "work"
-                # Keep Go test fixtures outside the checkout for repository-discovery tests.
-                env = dict(os.environ, IMGEN_CHECK_DIR=str(scratch), PYTHONDONTWRITEBYTECODE="1")
-                # Recheck the path before handing it to tools that require an absolute path.
-                with pool() as current, directory(current, name) as active, directory(active, "work") as target:
-                    if (identity(current), identity(active), identity(target)) != (identity(root), identity(run), identity(work)):
+        with ExitStack() as leases:
+            runs = {p: prepare(leases, root, name) for p, root in roots.items()}
+            temp = str(temporary / name / "work")
+            env = dict(os.environ, IMGEN_CHECK_DIR=str(scratch / name / "work"),
+                       TMPDIR=temp, GOTMPDIR=temp, PYTHONDONTWRITEBYTECODE="1")
+            # Recheck both paths before giving them to tools that require absolute paths.
+            for path, (run, work, _) in runs.items():
+                with pool(path) as current, directory(current, name) as active, directory(active, "work") as target:
+                    expected = (identity(roots[path]), identity(run), identity(work))
+                    if (identity(current), identity(active), identity(target)) != expected:
                         raise ValueError
-                try:
-                    result = subprocess.run(command, env=env, pass_fds=(run,))
-                    code = result.returncode
-                    if code < 0:
-                        code = 128 - code
-                except OSError:
-                    print("check-workspace: could not start command", file=sys.stderr)
-                    code = 127
-        try:
-            if clean(root, name, finished=(record, code)):
-                return code
-            print("check-workspace: cannot verify scratch ownership, cleanup skipped", file=sys.stderr)
-        except BlockingIOError:
-            print("check-workspace: scratch still in use after 5 seconds, cleanup deferred", file=sys.stderr)
-        except (OSError, ValueError, RecursionError):
-            print("check-workspace: cannot safely complete scratch cleanup", file=sys.stderr)
-        return code or 1
+            try:
+                result = subprocess.run(command, env=env, pass_fds=tuple(run for run, _, _ in runs.values()))
+                code = result.returncode
+                if code < 0:
+                    code = 128 - code
+            except OSError:
+                print("check-workspace: could not start command", file=sys.stderr)
+                code = 127
+
+        deadline = time.monotonic() + 5
+        complete = True
+        for path, root in roots.items():
+            # Retain a single failure report, only in the existing repository pool.
+            finished = (runs[path][2], code if path == scratch else 0)
+            try:
+                if clean(path, root, name, finished=finished, deadline=deadline):
+                    continue
+                print("check-workspace: cannot verify scratch ownership, cleanup skipped", file=sys.stderr)
+            except BlockingIOError:
+                print("check-workspace: scratch still in use after 5 seconds, cleanup deferred", file=sys.stderr)
+            except (OSError, ValueError, RecursionError):
+                print("check-workspace: cannot safely complete scratch cleanup", file=sys.stderr)
+            complete = False
+        return code if complete else code or 1
 
 
 if __name__ == "__main__":
